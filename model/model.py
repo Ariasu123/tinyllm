@@ -221,7 +221,7 @@ class Attention(nn.Module):
         self,
         x:torch.Tensor,
         position_embeddings: Tuple[torch.Tensor,torch.Tensor],
-        # 过去词的kv
+        # 过去词的kv缓存
         past_key_value: Optional[Tuple[torch.Tensor,torch.Tensor]] = None,
         use_cache=False,
         attention_mask:Optional[torch.Tensor] = None,
@@ -280,7 +280,9 @@ class Attention(nn.Module):
             # scores的形状为[bsz, heads, seq_len, total_len]
             scores = (xq @ xk.transpose(-2,-1)) / math.sqrt(self.head_dim)
 
-            # 应用注意力掩码
+            # ------应用注意力掩码------
+
+            # 内部掩码（因果掩码）
             # scores[:,:,:,-seq_len]选中了scores张量中最后seq_len个位置的所有分数
             # torch.triu创建一个上三角矩阵，用于生成因果掩码
             # 右上角的元素被设置为-inf，左下角的元素被设置为0
@@ -289,7 +291,7 @@ class Attention(nn.Module):
                 diagonal=1,
             )
 
-            # 外部掩码 
+            # 外部掩码（屏蔽[PAD]或逻辑不关块）
             # attendion_mask的形状为[bsz,total_len]
             if attention_mask is not None:
                 extended_attention_mask = attention_mask.unsqueeeze(1).unsqueeze(2) # [bsz,1,1,total_len]
