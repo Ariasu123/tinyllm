@@ -73,6 +73,9 @@ class MokioMindConfig(PretrainedConfig):
 
 import torch
 import torch.nn as nn
+import math
+from typing import Optional,Tuple
+import torch.nn.functional as F
 
 # 实现RmsNorm
 # 继承nn.Module
@@ -85,7 +88,228 @@ class RmsNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 # forward方法中实现RmsNorm的计算逻辑
     def _norm(self,x):
-        return torch.rsqrt(x.pow(2).mean(-1,keepdim=True)+self.eps)
+        return x * torch.rsqrt(x.pow(2).mean(-1,keepdim=True)+self.eps)
     
     def forward(self,x):
         return self.weight * self._norm(x.float()).type_as(x)
+
+# 计算Yarn下的cos,sin表
+def precompute_freqs(
+        dim:int,
+        end:int = int(32*1024),
+        rope_base = 1e6,
+        rope_scaling: Optional[dict] = None,
+):
+    #1.初始化Rope标准频率
+    freqs,attn_factor = (
+        1.0 / (rope_base ** (torch.arange(0,dim,2)[: (dim // 2)].float() / dim)),
+        1.0,
+    )
+
+    #2.如果启用Yarn的Rope缩放
+    if rope_scaling is not None:
+        # 从字典中提取超参数
+        # orig_max: 模型训练的原始最大长度
+        # factor: 扩展的倍数
+        # beta_fast: 高频边界 不缩放
+        # beta_slow: 低频边界 按照factor缩放
+        # attn_factor: 注意力温度补偿因子
+        orig_max,factor,beta_fast,beta_slow,attn_factor = (
+            rope_scaling.get("original_max_position_embeddings", 2048),
+            rope_scaling.get("factor", 16),
+            rope_scaling.get("beta_fast", 32.0),
+            rope_scaling.get("beta_slow", 1.0),
+            rope_scaling.get("attention_factor", 1.0),  
+        )
+
+        #3.当推断长度大于原始训练长度时，进行频率缩放
+        if end / orig_max > 1.0:
+            # 用波长比例b 求解维度索引i
+            def inv_dim(b):
+                return (dim * math.log(orig_max / (b * 2 * math.pi)))/(
+                            2 * math.log(rope_base)
+                        )
+        
+        #4.计算高频和低频边界对应的维度索引
+        low = max(math.floor(inv_dim(beta_fast)), 0)
+        high = min(math.ceil(inv_dim(beta_slow)), dim // 2 - 1)
+
+        #5.计算混合因子ramp
+        ramp = torch.clamp(
+            (torch.arange(dim // 2 , device = freqs.device).float() - low) / max(high - low,0.001),
+            0,
+            1,
+        )
+    #6.根据ramp计算最终频率
+        freqs = freqs * (1 - ramp + ramp / factor)
+
+    #7.生成位置索引
+    t = torch.arange(end, device=freqs.device)
+
+    #8.计算sin和cos表
+    freqs = torch.outer(t, freqs).float()
+    freqs_cos = torch.cat([torch.cos(freqs), torch.cos(freqs)], dim=-1) * attn_factor
+    freqs_sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim=-1) * attn_factor
+    return freqs_cos, freqs_sin
+
+# 应用Rope位置编码
+def apply_rotary_pos_emb(q,k,cos,sin,position_ids=None , unsqueeze_dim = 1):
+    #代替复数乘积
+    def rotate_half(x):
+        return torch.cat(
+            [-x[..., x.shape[-1] // 2 :], x[..., : x.shape[-1] // 2]], dim=-1
+        )
+    q_embed = (q * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(q) * sin.unsqueeze(unsqueeze_dim))
+    k_embed = (k * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(k) * sin.unsqueeze(unsqueeze_dim))
+    return q_embed, k_embed 
+
+# 进行kv重复以支持多头共享
+def repeat_kv(x:torch.Tensor,n_rep:int) -> torch.Tensor:
+    # 提取张量的四个维度
+    bs , slen , num_key_value_heads , head_dim = x.shape
+    # 防呆设计
+    if n_rep == 1:
+        return x
+    # 通过切分在num_key_value_heads维度上增加一个维度
+    return(
+        x[:,:,:,None,:]
+        .expand(bs , slen , num_key_value_heads , n_rep ,head_dim)
+        .reshape(bs , slen ,num_key_value_heads * n_rep ,head_dim)
+    )
+
+# 注意力机制实现
+class Attention(nn.Module):
+    def __init__(self , args:MokioMindConfig):
+        super().__init__()
+
+        # 得出kv头的数量
+        self.num_key_value_heads = (
+            args.num_attention_heads
+            if args.num_key_value_heads is None
+            else args.num_key_value_heads
+        )
+        # 确保num_attention_heads可以被num_key_value_heads整除
+        assert args.num_attention_heads % self.num_key_value_heads ==0
+
+        # 导入参数
+        self.n_local_heads = args.num_attention_heads
+        self.n_local_kv_heads = self.num_key_value_heads
+        self.n_rep = self.n_local_heads // self.n_local_kv_heads
+        self.head_dim = args.hidden_size // args.num_attention_heads
+
+        # 对 q,k,v进行线性变换的层
+        self.q_proj = nn.Linear(args.hidden_size,args.num_attention_heads * self.head_dim , bias = False)
+        self.k_proj = nn.Linear(args.hidden_size,self.num_key_value_heads * self.head_dim ,bias =False)
+        self.v_proj = nn.Linear(args.hidden_size,self.num_key_value_heads * self.head_dim ,bias =False)
+
+        # 把多头注意力的输出投影回hidden_size维度
+        self.o_proj = nn.Linear(args.num_attention_heads * self.head_dim , args.hidden_size , bias = False)
+
+        # 防止过拟合的dropout层
+        self.dropout = args.dropout
+        self.attn_dropout = nn.Dropout(args.dropout)
+        self.resid_dropout = nn.Dropout(args.dropout)
+
+        #flash attention开关
+        self.flash = (
+            hasattr(torch.nn.functional,"scaled_dot_product_attention")
+            and args.flash_attention
+        )
+    
+    # 前向传播方法
+    def forward(
+        self,
+        x:torch.Tensor,
+        position_embeddings: Tuple[torch.Tensor,torch.Tensor],
+        # 过去词的kv
+        past_key_value: Optional[Tuple[torch.Tensor,torch.Tensor]] = None,
+        use_cache=False,
+        attention_mask:Optional[torch.Tensor] = None,
+    ):
+        # 得到输入的batch size和序列长度
+        bsz , seq_len , _ = x.shape
+
+        # 线性变换得到q,k,v
+        xq,xk,xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+
+        # 将q,k,v重塑为多头格式
+        xq = xq.view(bsz , seq_len , self.n_local_heads , self.head_dim)
+        xk = xk.view(bsz , seq_len , self.n_local_kv_heads , self.head_dim)
+        xv = xv.view(bsz , seq_len , self.n_local_kv_heads , self.head_dim)
+
+        # 提出cos sin表
+        cos,sin = position_embeddings
+
+        # 应用Rope位置编码,cos和sin的形状为[seq_len, head_dim]
+        # apply_rotary_pos_emb的实现中，cos和sin在维度1位置被扩展以匹配q和k的形状
+        xq,xk = apply_rotary_pos_emb(xq,xk,cos,sin)
+
+        # ------------kv cache 处理-------------------
+        # 如果提供了past_key_value，则将新的k和v与缓存的k和v连接起来    
+        if past_key_value is not None:
+            xk = torch.cat([past_key_value[0],xk],dim=1)
+            xv = torch.cat([past_key_value[1],xv],dim=1)
+        
+        # 如果需要缓存，返回拼接的k和v
+        past_kv = (xk,xv) if use_cache else None
+
+        # -----------GQA : 进行kv重复以支持多头共享----------
+        # 进行矩阵旋转 torch只支持最后两个维度进行矩阵乘法，所以需要先把n_local_heads和head_dim交换位置
+        xq = xq.transpose(1,2) # [bsz, n_local_heads, seq_len, head_dim]
+        xk = repeat_kv(xk,self.n_rep).transpose(1,2)
+        xv = repeat_kv(xv,self.n_rep).transpose(1,2)
+
+        #------------Attention计算-------------------
+        # 优先使用flash attention，如果满足条件则调用torch的scaled_dot_product_attention，否则使用传统的点积注意力计算
+        if(
+            self.flash                   #条件一：初始化时启用了flash attention
+            and (seq_len > 1)            #条件二：序列长度大于1（长度为1时不需要计算注意力）
+            and (past_key_value is None) #条件三：没有提供past_key_value（全量计算模式prefill）
+            # 条件四：没有提供attention_mask，或者提供的attention_mask全为1
+            and (attention_mask is None or torch.all(attention_mask == 1)) 
+        ):
+            output = F.scaled_dot_product_attention(
+                xq,
+                xk,
+                xv,
+                dropout_p=self.dropout if self.training else 0.0,
+                is_causal=True, # 自动开启因果掩码
+            )
+        else:
+            # 标准实现 scores = QK^T / sqrt(d_k) 
+            # scores的形状为[bsz, heads, seq_len, total_len]
+            scores = (xq @ xk.transpose(-2,-1)) / math.sqrt(self.head_dim)
+
+            # 应用注意力掩码
+            # scores[:,:,:,-seq_len]选中了scores张量中最后seq_len个位置的所有分数
+            # torch.triu创建一个上三角矩阵，用于生成因果掩码
+            # 右上角的元素被设置为-inf，左下角的元素被设置为0
+            scores[:,:,:,-seq_len:] += torch.triu(
+                torch.full((seq_len,seq_len),float("-inf"),device=scores.device),
+                diagonal=1,
+            )
+
+            # 外部掩码 
+            # attendion_mask的形状为[bsz,total_len]
+            if attention_mask is not None:
+                extended_attention_mask = attention_mask.unsqueeeze(1).unsqueeze(2) # [bsz,1,1,total_len]
+                # 原掩码1表示注意，0表示不注意
+                extended_attention_mask = (1.0 - extended_attention_mask) * -1e9 
+                scores += extended_attention_mask
+
+            # softmax归一化得到注意力权重
+            # types_as(xq)确保scores的dtype与xq相同，避免数值不稳定
+            # scores的形状为[bsz, heads, seq_len, total_len]
+            scores = F.softmax(scores.float(),dim=-1).type_as(xq)
+            scores = self.attn_dropout(scores)
+            # xv的形状为[bsz, n_k_v_heads, total_len, head_dim]
+            output = scores @ xv #此时output的形状为[bsz, n_heads, seq_len, head_dim]
+
+        # 恢复形状 + 残差dropout
+        # 先reshape为[bsz, seq_len, n_heads * head_dim]找回形状，再通过线性层投影回hidden_size维度
+        output = output.transpose(1,2).reshape(bsz, seq_len , -1) # [bsz, seq_len, hidden_size]
+        output = self.resid_dropout(self.o_proj(output))
+
+        # output输出用于后续的残差连接
+        # 累积的kv缓存
+        return output , past_kv
