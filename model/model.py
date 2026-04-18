@@ -76,6 +76,8 @@ import torch.nn as nn
 import math
 from typing import Optional,Tuple
 import torch.nn.functional as F
+from transformers.activations import ACT2FN
+
 
 # 实现RmsNorm
 # 继承nn.Module
@@ -315,3 +317,27 @@ class Attention(nn.Module):
         # output输出用于后续的残差连接
         # 累积的kv缓存
         return output , past_kv
+    
+class FeedForward(nn.Module):
+    def __init__(self,config:MokioMindConfig):
+        super().__init__()
+
+        # intermediate_size内部维度（升维）系数8/3 为了保持与原始模型参数量相似
+        if config.intermediate_size is None:
+            intermediate_size = int(config.hidden_size * 8 / 3)
+
+            # (A + B - 1 // B)的作用是实现向上取整成B的倍数，为了更好地利用GPU并行计算
+            config.intermediate_size = ((intermediate_size + 64 - 1 ) // 64) * 64
+        
+        # 定义三层线性变换，以及选定silu作为激活函数
+        self.gate_proj = nn.Linear(config.hidden_size , config.intermediate_size , bias = False)
+        self.up_proj = nn.Linear(config.hidden_size , config.intermediate_size , bias = False)
+        self.down_proj = nn.Linear(config.intermediate_size , config.hidden_size , bias = False)
+        # ACT2FN是transformers里激活函数的映射表，支持'silu','gelu'等
+        self.act_fn = ACT2FN[config.hidden_act]
+        self.dropout = nn.Dropout(config.dropout)
+
+    def forward(self,x):
+        # * 是逐元素乘法，gate_proj的输出经过激活函数后与up_proj的输出相乘，形成了一个门控机制
+        grated = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
+        return self.dropout(self.down_proj(grated))
