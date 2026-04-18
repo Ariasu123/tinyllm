@@ -341,3 +341,45 @@ class FeedForward(nn.Module):
         # * 是逐元素乘法，gate_proj的输出经过激活函数后与up_proj的输出相乘，形成了一个门控机制
         grated = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
         return self.dropout(self.down_proj(grated))
+
+# 拼接Transformer块，包含一个Attention层和一个FeedForward层，以及两个RmsNorm层
+class TransformerBlock(nn.Module):
+    def __init__(self, layer_id : int , config : MokioMindConfig):
+        super().__init__()
+        self.layer_id = layer_id
+        self.num_attention_heads = config.num_attention_heads
+        self.hidden_size = config.hidden_size
+        self.head_dim = self.hidden_size // self.num_attention_heads
+        
+        # 初始化注意力和前馈网络
+        self.self_attn = Attention(config)
+        self.ffn = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
+
+        # 每个子层前的RmsNorm
+        self.input_layernorm = RmsNorm(config.hidden_size , eps = config.rms_norm_eps)
+        self.post_attention_layernorm = RmsNorm(config.hidden_size , eps = config.rms_norm_eps)
+
+    # 前向传播方法，输入参数主要对齐Attention层和FeedForward层的输入输出
+    def forward(
+        self,
+        hidden_states,
+        position_embeddings,
+        past_key_value = None,
+        use_cache = False,
+        attention_mask = None,
+    ):
+        # 残差连接模式：先做LayerNorm -> Attention -> 残差相加 -> LayerNorm -> FFN -> 残差相加
+        # 保存残差以供后续相加   
+        residual = hidden_states
+        hidden_states , present_key_value = self.self_attn(
+            self.input_layernorm(hidden_states),
+            position_embeddings,
+            past_key_value,
+            use_cache,
+            attention_mask,
+        )
+        hidden_states = residual + hidden_states
+
+        # ffn子层
+        hidden_states = hidden_states + self.ffn(self.post_attention_layernorm(hidden_states))
+        return hidden_states , present_key_value
