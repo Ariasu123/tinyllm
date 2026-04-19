@@ -74,7 +74,7 @@ class MokioMindConfig(PretrainedConfig):
 import torch
 import torch.nn as nn
 import math
-from typing import Optional,Tuple
+from typing import Optional,Tuple ,List
 import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
@@ -383,3 +383,107 @@ class TransformerBlock(nn.Module):
         # ffn子层
         hidden_states = hidden_states + self.ffn(self.post_attention_layernorm(hidden_states))
         return hidden_states , present_key_value
+    
+# 按结构图拼接整个模型
+class MokioMindModel(nn.Module):
+    def __init__(self , config : MokioMindConfig):
+        super().__init__()
+        self.config = config
+
+        # 词嵌入层
+        self.vocab_size , self.num_hidden_layers = (
+            config.vocab_size,
+            config.num_hidden_layers,
+        )
+        self.embed_tokens = nn.Embedding(config.vocab_size , config.hidden_size)
+        
+        # 预计算Rope位置编码表
+        freqs_cos , freqs_sin = precompute_freqs(
+            dim = config.hidden_size // config.num_attention_heads,
+            end = config.max_position_embeddings,
+            rope_base=config.rope_theta,
+            rope_scaling = config.rope_scaling,
+        )
+        # 将频率表注册为buffer，确保它们在模型保存和加载时被正确处理,不存在参数汇中
+        self.register_buffer("freqs_cos", freqs_cos, persistent=False)
+        self.register_buffer("freqs_sin", freqs_sin, persistent=False)
+
+        # 堆叠Transformer块
+        self.layers = nn.ModuleList(
+            [TransformerBlock(i, config) for i in range(config.num_hidden_layers)]
+        )
+
+        # dropout和最后的RmsNorm层
+        self.dropout = nn.Dropout(config.dropout)
+        self.norm = RmsNorm(config.hidden_size , eps = config.rms_norm_eps)
+    
+    def forward(
+        self,
+        input_ids : Optional[torch.Tensor] = None,
+        attention_mask : Optional[torch.Tensor] = None,
+        past_key_values : Optional[List[Tuple[torch.Tensor , torch.Tensor]]] = None,
+        use_cache : bool = False,
+        **kwargs,
+    ):
+        # inpu_ids的形状为[bsz, seq_len]
+        bsz , seq_len = input_ids.shape
+
+        # huggingface 兼容性检查 hasattr函数检查past_key_values是否具有"layers"属性，
+        # 如果有则说明它是一个包含层信息的对象，而不是预期的列表格式，因此将其设置为None。
+        if hasattr(past_key_values , "layers"):
+            past_key_values = None
+
+        # A or B: 如果past_key_values为None，则创建一个长度为num_hidden_layers的列表，；否则直接使用past_key_values
+        past_key_values = past_key_values or [None] * self.num_hidden_layers
+
+        # 计算start_pos：如果存在past，则start_pos为已有past序列长度
+        # past_key_values[0] 形如 (k, v)，k.shape = [bsz, past_seq_len, n_kv_heads, head_dim]
+        # shape[1] 对应past_seq_len，即已经缓存的序列长度，作为当前输入序列的起始位置
+        start_pos = (
+            past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
+        )
+        # 从预计算的频率表中切片得到当前输入序列所需的cos和sin
+        position_embeddings = (
+            self.freqs_cos[start_pos : start_pos + seq_len],
+            self.freqs_sin[start_pos : start_pos + seq_len],
+        )
+
+        # 词嵌入
+        hidden_states = self.dropout(self.embed_tokens(input_ids))
+
+        # 逐层前向，通过zip把layer和对应的past_key_value配对,逐层添加kv缓存
+        presents = []
+        # layer就是TransformerBlock对象，past_key_value是对应层的缓存
+        # enumerate提供层索引layer_idx
+        for layer_idx , (layer ,past_key_value)in enumerate(
+            zip(self.layers , past_key_values)
+        ):
+            # 一层一层地前向传播，输入hidden_states
+            hidden_states , present = layer(
+                # 1. 绝对核心输入（张量）：全行业默契排在最前，直接按位置传，代码简洁
+                hidden_states,
+                position_embeddings,
+                # 2. 控制开关与缓存（可选参数）：【必须】带上等号（关键字传参）！
+                # 作用：无视底层 layer 的接收顺序。防止把 cache 当作 mask 传进去，
+                past_key_value = past_key_value,
+                use_cache = use_cache,
+                attention_mask = attention_mask,
+            )
+            presents.append(present)
+        
+        # 最后经过RmsNorm层
+        hidden_states = self.norm(hidden_states)
+
+        # 如果使用MoE，收集每层的aux_loss并求和返回以便训练使用
+        aux_loss = sum(
+            [
+                layer.ffn.aux_loss
+                for layer in self.layers
+                if isinstance(
+                    layer.ffn, MOEFeedForward
+                    )
+            ],
+            hidden_states.new_zeros(1).squeeze(),
+        )
+
+        return hidden_states , presents , aux_loss
