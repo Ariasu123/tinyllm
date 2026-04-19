@@ -132,18 +132,18 @@ def precompute_freqs(
                             2 * math.log(rope_base)
                         )
         
-        #4.计算高频和低频边界对应的维度索引
-        low = max(math.floor(inv_dim(beta_fast)), 0)
-        high = min(math.ceil(inv_dim(beta_slow)), dim // 2 - 1)
+             #4.计算高频和低频边界对应的维度索引
+            low = max(math.floor(inv_dim(beta_fast)), 0)
+            high = min(math.ceil(inv_dim(beta_slow)), dim // 2 - 1)
 
-        #5.计算混合因子ramp
-        ramp = torch.clamp(
-            (torch.arange(dim // 2 , device = freqs.device).float() - low) / max(high - low,0.001),
-            0,
-            1,
-        )
-    #6.根据ramp计算最终频率
-        freqs = freqs * (1 - ramp + ramp / factor)
+            #5.计算混合因子ramp
+            ramp = torch.clamp(
+                (torch.arange(dim // 2 , device = freqs.device).float() - low) / max(high - low,0.001),
+                0,
+                1,
+            )
+            #6.根据ramp计算最终频率
+            freqs = freqs * (1 - ramp + ramp / factor)
 
     #7.生成位置索引
     t = torch.arange(end, device=freqs.device)
@@ -296,7 +296,7 @@ class Attention(nn.Module):
             # 外部掩码（屏蔽[PAD]或逻辑不关块）
             # attendion_mask的形状为[bsz,total_len]
             if attention_mask is not None:
-                extended_attention_mask = attention_mask.unsqueeeze(1).unsqueeze(2) # [bsz,1,1,total_len]
+                extended_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2) # [bsz,1,1,total_len]
                 # 原掩码1表示注意，0表示不注意
                 extended_attention_mask = (1.0 - extended_attention_mask) * -1e9 
                 scores += extended_attention_mask
@@ -339,8 +339,8 @@ class FeedForward(nn.Module):
 
     def forward(self,x):
         # * 是逐元素乘法，gate_proj的输出经过激活函数后与up_proj的输出相乘，形成了一个门控机制
-        grated = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
-        return self.dropout(self.down_proj(grated))
+        gated = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
+        return self.dropout(self.down_proj(gated))
 
 # 拼接Transformer块，包含一个Attention层和一个FeedForward层，以及两个RmsNorm层
 class TransformerBlock(nn.Module):
