@@ -469,20 +469,32 @@ class MokioMindModel(nn.Module):
                 use_cache = use_cache,
                 attention_mask = attention_mask,
             )
+            # transformer块的输出hidden_states作为下一层的输入，
+            # present_key_value被收集到presents列表中以供返回,一共num_hidden_layers层
             presents.append(present)
         
         # 最后经过RmsNorm层
         hidden_states = self.norm(hidden_states)
 
-        # 如果使用MoE，收集每层的aux_loss并求和返回以便训练使用
+        # ========================================================================
+        # [MoE 负载均衡损失 (Auxiliary Loss) 收集]
+        # 核心作用：计算所有专家层的“摸鱼罚款”总和，强制路由门将词汇均匀分发给各个专家。
+        # ========================================================================
         aux_loss = sum(
+            # 1. 列表推导式 (List Comprehension) 与精准身份审查：
+            # 遍历所有楼层，利用 isinstance 动态识别当前车间是否为 MoE 架构。
+            # 只有 MoE 层才去提取 aux_loss；若是普通 FFN 层则直接跳过。
             [
+                # 添加到这个列表里的元素是每个 MoE 层的 aux_loss 张量
                 layer.ffn.aux_loss
                 for layer in self.layers
-                if isinstance(
-                    layer.ffn, MOEFeedForward
-                    )
+                if isinstance(layer.ffn, MOEFeedForward)
             ],
+            # 2. 极其关键的保底底薪 (start parameter)：
+            # 如果模型是纯普通架构(无MoE)，上方的推导式会返回空列表 []。
+            # 此时若无底薪，sum([]) 会返回纯 Python 的 CPU 整数 0，导致后续梯度相加时设备崩溃。
+            # new_zeros(1).squeeze() 借用 hidden_states 的躯壳，凭空捏造了一个
+            # 同设备 (如 GPU 0)、同精度 (如 bf16) 的 0 维标量张量 (纯量 0.0) 作为安全兜底。
             hidden_states.new_zeros(1).squeeze(),
         )
 
