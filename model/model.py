@@ -74,9 +74,11 @@ class MindConfig(PretrainedConfig):
 import torch
 import torch.nn as nn
 import math
-from typing import Optional,Tuple ,List
+from typing import Optional,Tuple ,List,Union
 import torch.nn.functional as F
 from transformers.activations import ACT2FN
+from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
+from transformers.modeling_outputs import CausalLMOutputWithPast
 
 
 # 实现RmsNorm
@@ -499,3 +501,91 @@ class MindModel(nn.Module):
         )
 
         return hidden_states , presents , aux_loss
+
+# -------------配合hugging face进行封装-----------------
+# 继承 PreTrainedModel 和 GenerationMixin
+# 获得了 .from_pretrained() (加载模型) 和 .generate() (生成对话)
+
+class MindCausalLM(PreTrainedModel , GenerationMixin):
+    # 告诉 HF 底层：“加载 config.json 时，请用 MindConfig
+    config_class = MindConfig
+
+    def __init__(self, config: MindConfig):
+        super().__init__(config)
+        self.model = MindModel(config)
+
+        # 输出层：将 hidden_size 映射回 vocab_size 以预测下一个
+        self.lm_head = nn.Linear(config.hidden_size , config.vocab_size , bias = False)
+        
+        # 权重绑定：输出层权重与输入词嵌入层权重共享，减少模型参数量并提升训练稳定性
+        self.model.embed_tokens.weight = self.lm_head.weight
+    
+    def forward(
+        self,
+        input_ids: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        past_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
+        use_cache: bool = False,
+
+        # "标准答案"（训练时提供）用于计算损失，与input_ids形状相同，包含每个位置的正确下一个词ID
+        labels: Optional[torch.Tensor] = None, 
+        # 0表示全算(训练用)，1表示只算最后一个字(聊天用) Union是格式兼容
+        logits_to_keep: Union[int , torch.Tensor] = 0,
+        **args,
+    ):
+        # 前向传播得到 hidden_states（为后续的Linear层与计算损失熵准备）、presents 和 aux_loss
+        hidden_states , presents , aux_loss = self.model(
+            input_ids = input_ids,
+            attention_mask = attention_mask,
+            past_key_values = past_key_values,
+            use_cache = use_cache,
+            **args,
+        )
+
+        # 进行切片处理
+        # 如果是聊天模式 (logits_to_keep=1)，slice_indices 就是 slice(-1, None)，代表只取最后一个词
+        # 如果是训练模式 (logits_to_keep=0)，slice_indices 就是 slice(0, None)，代表全保留
+        # isinstance(logits_to_keep, int) 检查 logits_to_keep 是否为整数，如果是则创建一个 slice 对象；
+        # 如果不是(即为torch.Tensor)，则直接使用 logits_to_keep 作为切片索引
+        slice_indices = (
+            slice(-logits_to_keep , None)
+            if isinstance(logits_to_keep , int)
+            else logits_to_keep
+        )
+
+        # 通过线性层得到最终的logits，形状为[bsz, seq_len, vocab_size]
+        logits = self.lm_head(hidden_states[:, slice_indices, :])
+        
+        # 如果提供了labels，则计算交叉熵损失
+        loss = None
+        if labels is not None:
+            # 进行错位处理
+            # 模型预测的砍掉最后一个词；标签则砍掉第一个词
+            # contiguous() 确保切片后的张量在内存中是连续的(切片底层是改变了指针)
+            shift_logits = logits[..., :-1, :].contiguous()
+
+            # labels形状是[bsz , seq_len]
+            shift_labels = labels[..., 1:].contiguous()
+
+            # 开始计算，为了符合c++的交叉熵函数
+            loss = F.cross_entropy(
+                # 动态展平前置维度 (-1 自动推导行数) 并保留最后的 vocab_size 维度，将 3D 张量重塑为 2D 矩阵
+                shift_logits.view(-1 , shift_logits.size(-1)),
+                
+                # 暴力展平所有维度 (-1)，将 2D 标签矩阵重塑为 1D 向量
+                shift_labels.view(-1),
+
+                # 遇到为了对齐凑数用的 [PAD] 字符 (通常设为-100)，直接无视，不扣分
+                ignore_index= -100,
+            )
+        # 根据hugging face 进行打包
+        output = CausalLMOutputWithPast(
+            loss = loss,
+            logits = logits,
+            past_key_values = presents,
+            hidden_states = hidden_states,
+        )
+        # 添加Moe的loss
+        output.aux_loss = aux_loss
+        
+        return output
