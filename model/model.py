@@ -1,8 +1,8 @@
 from transformers import PretrainedConfig
 
 
-class MokioMindConfig(PretrainedConfig):
-    model_type = "mokiomind"
+class MindConfig(PretrainedConfig):
+    model_type = "mind"
 
     def __init__(
         self,
@@ -181,7 +181,7 @@ def repeat_kv(x:torch.Tensor,n_rep:int) -> torch.Tensor:
 
 # 注意力机制实现
 class Attention(nn.Module):
-    def __init__(self , args:MokioMindConfig):
+    def __init__(self , args:MindConfig):
         super().__init__()
 
         # 得出kv头的数量
@@ -319,7 +319,7 @@ class Attention(nn.Module):
         return output , past_kv
     
 class FeedForward(nn.Module):
-    def __init__(self,config:MokioMindConfig):
+    def __init__(self,config:MindConfig):
         super().__init__()
 
         # intermediate_size内部维度（升维）系数8/3 为了保持与原始模型参数量相似
@@ -344,7 +344,7 @@ class FeedForward(nn.Module):
 
 # 拼接Transformer块，包含一个Attention层和一个FeedForward层，以及两个RmsNorm层
 class TransformerBlock(nn.Module):
-    def __init__(self, layer_id : int , config : MokioMindConfig):
+    def __init__(self, layer_id : int , config : MindConfig):
         super().__init__()
         self.layer_id = layer_id
         self.num_attention_heads = config.num_attention_heads
@@ -385,8 +385,8 @@ class TransformerBlock(nn.Module):
         return hidden_states , present_key_value
     
 # 按结构图拼接整个模型
-class MokioMindModel(nn.Module):
-    def __init__(self , config : MokioMindConfig):
+class MindModel(nn.Module):
+    def __init__(self , config : MindConfig):
         super().__init__()
         self.config = config
 
