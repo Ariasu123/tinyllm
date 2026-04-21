@@ -21,7 +21,9 @@ class MindConfig(PretrainedConfig):
         rope_theta: int = 1000000,
         inference_rope_scaling: bool = False,
         flash_attention: bool = True,
-        ############ MoE ############
+        # ############ MoE ############
+        # MoE is temporarily disabled in this repo snapshot. The config fields
+        # are kept for compatibility with earlier training scripts.
         use_moe: bool = False,
         num_experts_per_tok: int = 2,
         n_routed_experts: int = 4,
@@ -49,7 +51,9 @@ class MindConfig(PretrainedConfig):
         self.rope_theta = rope_theta
         self.inference_rope_scaling = inference_rope_scaling
         self.flash_attention = flash_attention
-        self.use_moe = use_moe
+        # MoE fields are intentionally neutralized for now so the dense model
+        # can run without the missing expert/router implementation.
+        self.use_moe = False
         self.num_experts_per_tok = num_experts_per_tok
         self.n_routed_experts = n_routed_experts
         self.n_shared_experts = n_shared_experts
@@ -355,7 +359,9 @@ class TransformerBlock(nn.Module):
         
         # 初始化注意力和前馈网络
         self.self_attn = Attention(config)
-        self.ffn = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
+        # MoE branch disabled:
+        # self.ffn = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
+        self.ffn = FeedForward(config)
 
         # 每个子层前的RmsNorm
         self.input_layernorm = RmsNorm(config.hidden_size , eps = config.rms_norm_eps)
@@ -478,27 +484,16 @@ class MindModel(nn.Module):
         # 最后经过RmsNorm层
         hidden_states = self.norm(hidden_states)
 
-        # ========================================================================
-        # [MoE 负载均衡损失 (Auxiliary Loss) 收集]
-        # 核心作用：计算所有专家层的“摸鱼罚款”总和，强制路由门将词汇均匀分发给各个专家。
-        # ========================================================================
-        aux_loss = sum(
-            # 1. 列表推导式 (List Comprehension) 与精准身份审查：
-            # 遍历所有楼层，利用 isinstance 动态识别当前车间是否为 MoE 架构。
-            # 只有 MoE 层才去提取 aux_loss；若是普通 FFN 层则直接跳过。
-            [
-                # 添加到这个列表里的元素是每个 MoE 层的 aux_loss 张量
-                layer.ffn.aux_loss
-                for layer in self.layers
-                if isinstance(layer.ffn, MOEFeedForward)
-            ],
-            # 2. 极其关键的保底底薪 (start parameter)：
-            # 如果模型是纯普通架构(无MoE)，上方的推导式会返回空列表 []。
-            # 此时若无底薪，sum([]) 会返回纯 Python 的 CPU 整数 0，导致后续梯度相加时设备崩溃。
-            # new_zeros(1).squeeze() 借用 hidden_states 的躯壳，凭空捏造了一个
-            # 同设备 (如 GPU 0)、同精度 (如 bf16) 的 0 维标量张量 (纯量 0.0) 作为安全兜底。
-            hidden_states.new_zeros(1).squeeze(),
-        )
+        # MoE auxiliary loss disabled:
+        # aux_loss = sum(
+        #     [
+        #         layer.ffn.aux_loss
+        #         for layer in self.layers
+        #         if isinstance(layer.ffn, MOEFeedForward)
+        #     ],
+        #     hidden_states.new_zeros(1).squeeze(),
+        # )
+        aux_loss = hidden_states.new_zeros(())
 
         return hidden_states , presents , aux_loss
 
