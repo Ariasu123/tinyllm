@@ -36,90 +36,191 @@ warnings.filterwarnings("ignore")
 
 
 def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
-    start_time = time.time()  # 记录开始时间
+    """
+    执行一个 epoch 的预训练主循环。
 
-    # 遍历数据批次
+    这个函数负责把“数据读取 -> 前向计算 -> loss 处理 -> 反向传播 ->
+    梯度累积 -> 参数更新 -> 日志打印 -> 周期性保存”串成一个完整的训练闭环。
+
+    参数:
+        epoch (int):
+            当前正在训练的 epoch 下标，通常从 0 开始。
+            打印日志时会显示为 `epoch + 1`，更符合人的阅读习惯。
+        loader (DataLoader):
+            当前 epoch 对应的数据加载器。它每次迭代会返回一个 batch，
+            这里约定返回 `(input_ids, labels, attention_mask)` 三个张量。
+        iters (int):
+            当前 epoch 预计要走的总 step 数。这个值不仅用于日志展示，
+            也参与学习率调度计算，因此它代表的是“这一轮训练按计划会执行多少步”。
+        start_step (int, optional):
+            断点续训时的起始 step。默认值为 0，表示从本轮第一个 batch 开始训练；
+            如果中途恢复，则可能从一个非零 step 开始继续。
+        wandb (optional):
+            实验跟踪对象。传入时会在训练过程中记录 loss、学习率、耗时等信息；
+            不传时则只在控制台打印日志。
+
+    依赖的外部对象:
+        - `args`: 保存训练配置，例如设备、学习率、梯度累积步数等
+        - `model`: 当前训练中的语言模型
+        - `optimizer`: 优化器
+        - `scaler`: AMP 梯度缩放器，用于 float16 混合精度训练
+        - `autocast_ctx`: 自动混合精度上下文
+        - `lm_config` / `checkpoint_dir`: 保存模型时使用
+
+    注意:
+        1. 这里的 `step` 是“当前 epoch 内的步数”，不是完整训练生命周期的全局步数。
+           真正用于学习率调度的全局进度，是通过 `epoch * iters + step` 近似得到的。
+        2. `loss` 在 backward 之前会除以 `accumulation_steps`，这是标准的梯度累积做法，
+           这样累计多个小 batch 后，其等效梯度规模和一个大 batch 接近。
+        3. 保存模型时既会保存一个 half 精度权重文件，也会保存完整的 resume checkpoint，
+           前者更适合加载推理，后者更适合断点续训。
+    """
+    # 记录当前 epoch 的起始时间，后面用来估算本轮已经花费的时间和剩余耗时。
+    start_time = time.time()
+
+    # enumerate 的起始值使用 start_step + 1，而不是默认的 0。
+    # 这样做的原因是:
+    # 1. 日志展示时 step 从 1 开始更直观；
+    # 2. 断点续训时，如果前面已经训练过若干 step，这里可以无缝接着编号往下走。
     for step, (input_ids, labels, attention_mask) in enumerate(
         loader, start=start_step + 1
     ):
+        # 将一个 batch 中的所有输入张量移动到目标设备。
+        # 这里通常是 GPU，也可能在调试场景下是 CPU。
+        # 如果不显式 `.to(args.device)`，模型和数据不在同一设备上会直接报错。
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
-        attention_mask = attention_mask.to(
-            args.device
-        )  # ！修正：接收并转移 attention_mask
+        attention_mask = attention_mask.to(args.device)
 
+
+        # - `epoch * iters` 表示前面完整 epoch 大约已经走过的步数`+ step` 表示当前 epoch 内已经进行到第几步
+        # `args.epochs * iters`:- 表示整个训练过程计划执行的总步数，用作学习率衰减的分母
         lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate)
 
+        # 优化器可能包含多个 param_group。
+        # 这里统一把每个参数组的学习率都更新为当前 step 对应的值。
         for param_group in optimizer.param_groups:
             param_group["lr"] = lr
 
+        # 在 autocast 上下文中执行前向计算。
         with autocast_ctx:
-            # 前向传播
+            # 前向传播。
+            # 模型内部会基于 `input_ids` 预测下一个 token，并结合 `labels`
+            # 自动计算语言模型的训练 loss。
+            # 同时把 attention_mask 传进去，确保 padding 位置不会参与有效计算，
+            # 也避免因无效 token 干扰注意力分布。
             res = model(
                 input_ids, labels=labels, attention_mask=attention_mask
-            )  # ！修正：直接传入labels和attention_mask，由模型内部计算loss
+            )
 
-            loss = (
-                res.loss + res.aux_loss
-            )  # ！修正：原手动计算loss_fct+loss_mask，现用模型内置的loss
+            # 总 loss 由两部分组成:
+            # 1. `res.loss`: 主任务损失，通常是语言模型的交叉熵损失
+            # 2. `res.aux_loss`: 辅助损失，常见于带路由/正则/专家平衡项的结构
+            loss = res.loss + res.aux_loss
 
+            # 梯度累积的关键步骤:
+            # 如果我们希望累计 N 个小 batch 再做一次参数更新，
+            # 那么每个小 batch 的 loss 需要先除以 N，再 backward。
+            # 这样累计起来的总梯度量级，才近似于一次“大 batch”训练的结果。
             loss = loss / args.accumulation_steps
 
+        # 使用 AMP 的梯度缩放器来执行反向传播。
+        # 对 float16 而言，直接 backward 有时会因为梯度太小而下溢；
+        # scaler 会先把 loss 放大，再在更新前适时还原。
         scaler.scale(loss).backward()
 
+        # 只有累计到指定步数时，才真正执行一次参数更新。
+        # 例如 accumulation_steps = 8 时:
+        # - 前 7 个 step 只累计梯度
+        # - 第 8 个 step 才 step/update/zero_grad
         if step % args.accumulation_steps == 0:
-            # scaler.unscale_(): 还原梯度的真实值
+            # 在做梯度裁剪之前，必须先把被 scaler 放大的梯度还原回真实值。
+            # 否则裁剪阈值会失真，导致裁剪行为不符合预期。
             scaler.unscale_(optimizer)
 
+            # 梯度裁剪可以抑制梯度爆炸，尤其对较深网络、长序列训练更有帮助。
+            # 当梯度范数超过阈值时，会被整体缩放到 `args.grad_clip` 附近。
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
 
-            # 📚 优化器更新知识点
-            # scaler.step(): 执行参数更新
-            # scaler.update(): 更新scaler的缩放因子
+            # `scaler.step(optimizer)`:
+            # - 如果当前梯度正常，则执行一次优化器更新
             scaler.step(optimizer)
+
+            # 根据当前梯度是否稳定，动态调整 loss scale。
+            # 这一步对 float16 混合精度训练尤其重要。
             scaler.update()
 
+            # 清空上一轮累计的梯度，为下一次累积窗口做准备。
+            # `set_to_none=True` 通常会比置零更省内存，也更高效。
             optimizer.zero_grad(set_to_none=True)
 
+        # 到达日志间隔，或者这是当前 epoch 的最后一步时，打印训练信息。
         if step % args.log_interval == 0 or step == iters:
+            # 已经花费的总时间，用于估算当前 epoch 的训练进度。
             spend_time = time.time() - start_time
-            current_loss = loss.item() * args.accumulation_steps  # 恢复真实损失值
-            current_lr = optimizer.param_groups[-1]["lr"]  # 当前学习率
 
+            # 前面为了梯度累积把 loss 除过 accumulation_steps，
+            # 这里打印时再乘回来，得到更符合直觉的“原始 batch loss”。
+            current_loss = loss.item() * args.accumulation_steps
+
+            # 取优化器最后一个参数组的学习率作为当前展示值。
+            # 在当前实现里所有参数组都被设置为同一个 lr，因此读任何一个都可以。
+            current_lr = optimizer.param_groups[-1]["lr"]
+
+            # 粗略估算当前 epoch 剩余时间（分钟）。
+            # 计算思路:
+            # - `spend_time / (step + 1)` 近似每一步平均耗时
+            # - 乘 `iters` 估算整个 epoch 总耗时
+            # - 再减去已花费时间，得到剩余时间
+            #
+            # 这里使用整数除法，结果是一个较粗粒度的分钟数。
             eta_min = spend_time / (step + 1) * iters // 60 - spend_time // 60
 
             Logger(
                 f"Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}) loss:{current_loss:.6f} lr:{current_lr:.12f} epoch_Time:{eta_min}min:"
             )
 
-            # 记录到实验跟踪系统
+            # 如果启用了实验跟踪，同时把关键指标上报到 wandb / swanlab。
+            # 这样训练过程就可以在外部面板中可视化查看。
             if wandb:
                 wandb.log(
                     {"loss": current_loss, "lr": current_lr, "epoch_Time": eta_min}
                 )
 
+        # 按固定间隔保存模型，或者在本轮最后一步强制保存一次。
+        # 保存操作只在主进程执行，避免 DDP 多个进程同时写同一路径。
         if (step % args.save_interval == 0 or step == iters) and is_main_process():
-            model.eval()  # 切换到评估模式
+            # 进入 eval 模式后，dropout 等训练态行为会被关闭。
+            # 虽然这里只是保存而不是验证，但切到 eval 可以保证拿到更“干净”的权重状态。
+            model.eval()
 
-            # 构建保存路径
+            # 如果模型启用了 MoE，则在权重文件名中加后缀，避免与普通模型混淆。
             moe_suffix = (
                 "_moe" if hasattr(lm_config, "use_moe") and lm_config.use_moe else ""
             )
             ckp = f"{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth"
 
-            # 📚 分布式模型保存知识点
-            # DDP模型需要通过.module访问真正的模型
+            # DDP 包裹后的模型真实参数存放在 `model.module` 中；
+            # 非 DDP 场景则直接从 `model` 读取。
             if isinstance(model, torch.nn.parallel.DistributedDataParallel):
                 state_dict = model.module.state_dict()
             else:
                 state_dict = model.state_dict()
 
-            # 📚 半精度保存知识点
-            # 将float32参数转为float16，减少存储空间
+            # 纯权重文件转为 half 精度再保存，主要目的是减少磁盘占用。
+            # 这种文件更适合部署或后续快速加载；
+            # 但为了稳妥续训，完整 checkpoint 仍然会另外保存一份原始训练状态。
             state_dict = {k: v.half() for k, v in state_dict.items()}
             torch.save(state_dict, ckp)
 
-            # 保存完整训练状态
+            # 保存完整训练现场，包括:
+            # - 模型参数
+            # - 优化器状态
+            # - AMP scaler 状态
+            # - 当前 epoch / step
+            # - wandb 运行 id
+            #
+            # 这份数据主要服务于断点续训，而不是推理部署。
             lm_checkpoint(
                 lm_config,
                 weight=args.save_weight,
@@ -132,11 +233,12 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
                 save_dir=checkpoint_dir,
             )
 
-            model.train()  # 恢复训练模式
+            # 保存结束后恢复到 train 模式，继续后续 batch 的训练。
+            model.train()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="MokioMind Pretraining")
+    parser = argparse.ArgumentParser(description="Mind Pretraining")
 
     # ========== 基础训练参数 ==========
     parser.add_argument(
@@ -187,7 +289,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_path",
         type=str,
-        default="dataset/pretrain_t2t_mini.jsonl",  # ！修正：原"dataset/..."缺少../前缀
+        default="dataset/pretrain_t2t_mini.jsonl",  
         help="预训练数据路径",
     )
     parser.add_argument(
