@@ -346,8 +346,7 @@ if __name__ == "__main__":
     lm_config = MindConfig(
         hidden_size=args.hidden_size,
         num_hidden_layers=args.num_hidden_layers,
-        # MoE config pass-through disabled until the implementation is restored.
-        use_moe=False,
+        use_moe=bool(args.use_moe),
     )
 
     # 📚 断点续训知识点

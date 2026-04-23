@@ -22,11 +22,13 @@ class MindConfig(PretrainedConfig):
         inference_rope_scaling: bool = False,
         flash_attention: bool = True,
         # ############ MoE ############
-        # MoE is temporarily disabled in this repo snapshot. The config fields
-        # are kept for compatibility with earlier training scripts.
         use_moe: bool = False,
-        num_experts_per_tok: int = 2,
-        n_routed_experts: int = 4,
+        num_experts: int = 4,
+        num_experts_per_tok: int = 1,
+        moe_intermediate_size: int = None,
+        router_aux_loss_coef: float = 5e-4,
+        # Backward-compatible fields kept for older checkpoints/scripts.
+        n_routed_experts=None,
         n_shared_experts: int = 1,
         scoring_func: str = "softmax",
         aux_loss_alpha: float = 0.01,
@@ -51,11 +53,18 @@ class MindConfig(PretrainedConfig):
         self.rope_theta = rope_theta
         self.inference_rope_scaling = inference_rope_scaling
         self.flash_attention = flash_attention
-        # MoE fields are intentionally neutralized for now so the dense model
-        # can run without the missing expert/router implementation.
-        self.use_moe = False
+        self.use_moe = use_moe
+        self.num_experts = num_experts
         self.num_experts_per_tok = num_experts_per_tok
-        self.n_routed_experts = n_routed_experts
+        self.moe_intermediate_size = (
+            moe_intermediate_size
+            if moe_intermediate_size is not None
+            else self.intermediate_size
+        )
+        self.router_aux_loss_coef = router_aux_loss_coef
+        self.n_routed_experts = (
+            n_routed_experts if n_routed_experts is not None else num_experts
+        )
         self.n_shared_experts = n_shared_experts
         self.seq_aux = seq_aux
         self.norm_topk_prob = norm_topk_prob
@@ -325,20 +334,26 @@ class Attention(nn.Module):
         return output , past_kv
     
 class FeedForward(nn.Module):
-    def __init__(self,config:MindConfig):
+    def __init__(self, config: MindConfig, intermediate_size: Optional[int] = None):
         super().__init__()
 
         # intermediate_size内部维度（升维）系数8/3 为了保持与原始模型参数量相似
-        if config.intermediate_size is None:
-            intermediate_size = int(config.hidden_size * 8 / 3)
+        ff_intermediate_size = intermediate_size
+        if ff_intermediate_size is None:
+            ff_intermediate_size = config.intermediate_size
+
+        if ff_intermediate_size is None:
+            ff_intermediate_size = int(config.hidden_size * 8 / 3)
 
             # (A + B - 1 // B)的作用是实现向上取整成B的倍数，为了更好地利用GPU并行计算
-            config.intermediate_size = ((intermediate_size + 64 - 1 ) // 64) * 64
+            ff_intermediate_size = ((ff_intermediate_size + 64 - 1 ) // 64) * 64
+            if intermediate_size is None:
+                config.intermediate_size = ff_intermediate_size
         
         # 定义三层线性变换，以及选定silu作为激活函数
-        self.gate_proj = nn.Linear(config.hidden_size , config.intermediate_size , bias = False)
-        self.up_proj = nn.Linear(config.hidden_size , config.intermediate_size , bias = False)
-        self.down_proj = nn.Linear(config.intermediate_size , config.hidden_size , bias = False)
+        self.gate_proj = nn.Linear(config.hidden_size , ff_intermediate_size , bias = False)
+        self.up_proj = nn.Linear(config.hidden_size , ff_intermediate_size , bias = False)
+        self.down_proj = nn.Linear(ff_intermediate_size , config.hidden_size , bias = False)
         # ACT2FN是transformers里激活函数的映射表，支持'silu','gelu'等
         self.act_fn = ACT2FN[config.hidden_act]
         self.dropout = nn.Dropout(config.dropout)
@@ -347,6 +362,77 @@ class FeedForward(nn.Module):
         # * 是逐元素乘法，gate_proj的输出经过激活函数后与up_proj的输出相乘，形成了一个门控机制
         gated = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
         return self.dropout(self.down_proj(gated))
+
+# MoE模块
+class MOEFeedForward(nn.Module):
+    def __init__(self , config: MindConfig):
+        super().__init__()
+        self.config = config
+         
+        # 门控网络
+        self.gate = nn.Linear(config.hidden_size , config.num_experts , bias = False)
+
+        # 专家集合
+        self.experts = nn.ModuleList(
+            [FeedForward(config , intermediate_size=config.moe_intermediate_size)  for _ in range(config.num_experts)]
+        )
+        # 激活函数
+        self.act_fn = ACT2FN[config.hidden_act]
+
+    def forward(self , x):
+        batch_size , seq_len , hidden_size = x.shape
+
+        # 1.【平铺数据】：把所有 Token 排成一长队，形状变为 (总Token数, hidden_size)
+        x_flat = x.view(-1 , hidden_size)
+
+        # 2.【计算得分】：让 Gate 给每个 Token 分配专家的倾向性打分。
+        # scores 形状 （总token数，专家评分）
+        scores = F.softmax(self.gate(x_flat) , dim = -1)
+
+        # 3.【Top-K 路由】：为每个 Token 挑出得分最高的 K 个专家。
+        # topk_weight: 挑出的最高分数值 ,topk_idx: 对应的专家编号
+        topk_weight , topk_idx = torch.topk(
+            scores , k = self.config.num_experts_per_tok , dim = -1, sorted = False
+        )
+
+        # 4.【权重归一化】：把挑出来的 K 个权重重新按比例放大，使其和恢复到 1
+        if self.config.norm_topk_prob:
+            topk_weight = topk_weight / (topk_weight.sum(dim = -1 , keepdim = True) + 1e-20)
+
+        # 5.存放容器：创建一个和 x_flat 形状一样的全 0 矩阵，用来装各个专家的计算结果
+        y = torch.zeros_like(x_flat)
+
+        # 6.【稀疏计算核心】：遍历每一个专家，让它们只处理分配给自己的 Token。
+        for i ,expert in enumerate(self.experts):
+            mask = (topk_idx == i)
+            # any()：只要有一个是 True，就是 True。
+            # 该序列中有专家被使用
+            if mask.any():
+                # token_idx 得到的是一个一维列表，比如 [1, 5, 12]，代表第1、5、12个词归当前专家管
+                # .nonzero(): 找出上面所有标记为 True 的位置索引（行号），返回的是二维格式。.flatten()变成一位数组
+                token_idx = mask.any(dim = -1).nonzero().flatten()
+
+                weight = topk_weight[mask].view(-1,1)
+                
+                y.index_add(0, token_idx , (expert(x_flat[token_idx]) * weight ).to(y.dtype))
+            elif self.training:
+                y[0,0] += 0 * sum(p.sum() for p in expert.parameters())
+        
+         # 7. 【负载均衡损失 (Auxiliary Loss)】
+            #self.config.router_aux_loss_coef是一个调节系数
+            # 训练阶段
+            if self.training and self.config.router_aux_loss_coef > 0 :
+                # 统计实际负载：用 one_hot 把编号转成表格，再纵向求平均，算出每个专家实际分到了百分之几的 Token
+                load = F.one_hot(topk_idx , self.config.num_experts).float().mean(0)
+                
+                # 计算偏心罚款：实际负载(load) * 预期负载(scores.mean) 求和，乘积越大代表越偏心，惩罚越重。
+                self.aux_loss = (load * scores.mean(0)).sum() * self.config.num_experts * self.config.router_aux_loss_coef
+            else:
+                # 推理阶段：不需要算 Loss，生成一个与 scores 物理属性完全相同、形状为标量 0 的替身
+                self.aux_loss = scores.new_zeros(1).squeeze()
+            
+        return y.view(batch_size , seq_len , hidden_size)
+
 
 # 拼接Transformer块，包含一个Attention层和一个FeedForward层，以及两个RmsNorm层
 class TransformerBlock(nn.Module):
@@ -360,8 +446,7 @@ class TransformerBlock(nn.Module):
         # 初始化注意力和前馈网络
         self.self_attn = Attention(config)
         # MoE branch disabled:
-        # self.ffn = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
-        self.ffn = FeedForward(config)
+        self.ffn = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
 
         # 每个子层前的RmsNorm
         self.input_layernorm = RmsNorm(config.hidden_size , eps = config.rms_norm_eps)
@@ -485,16 +570,14 @@ class MindModel(nn.Module):
         hidden_states = self.norm(hidden_states)
 
         # MoE auxiliary loss disabled:
-        # aux_loss = sum(
-        #     [
-        #         layer.ffn.aux_loss
-        #         for layer in self.layers
-        #         if isinstance(layer.ffn, MOEFeedForward)
-        #     ],
-        #     hidden_states.new_zeros(1).squeeze(),
-        # )
-        aux_loss = hidden_states.new_zeros(())
-
+        aux_loss = sum(
+             [
+                 layer.ffn.aux_loss
+                 for layer in self.layers
+                 if isinstance(layer.ffn, MOEFeedForward)
+             ],
+             hidden_states.new_zeros(1).squeeze(),
+         )
         return hidden_states , presents , aux_loss
 
 # -------------配合hugging face进行封装-----------------
