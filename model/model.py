@@ -397,6 +397,7 @@ class MOEFeedForward(nn.Module):
 
         # 4.【权重归一化】：把挑出来的 K 个权重重新按比例放大，使其和恢复到 1
         if self.config.norm_topk_prob:
+            # topk_idx , topk_weight 形状为【num_tokens , k (得分高的前k专家)】
             topk_weight = topk_weight / (topk_weight.sum(dim = -1 , keepdim = True) + 1e-20)
 
         # 5.存放容器：创建一个和 x_flat 形状一样的全 0 矩阵，用来装各个专家的计算结果
@@ -412,6 +413,7 @@ class MOEFeedForward(nn.Module):
                 # .nonzero(): 找出上面所有标记为 True 的位置索引（行号），返回的是二维格式。.flatten()变成一位数组
                 token_idx = mask.any(dim = -1).nonzero().flatten()
 
+                # pytorch的布尔索引，只取mask == true的元素
                 weight = topk_weight[mask].view(-1,1)
                 
                 y.index_add(0, token_idx , (expert(x_flat[token_idx]) * weight ).to(y.dtype))
