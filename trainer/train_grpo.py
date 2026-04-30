@@ -15,7 +15,7 @@ from transformers import AutoTokenizer, AutoModel
 __package__ = "trainer"
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from model.MokioModel import MokioMindConfig
+from model.model import MindConfig
 from dataset.lm_dataset import RLAIFDataset
 from trainer.trainer_utils import (
     Logger,
@@ -359,7 +359,7 @@ if __name__ == "__main__":
     setup_seed(42 + (dist.get_rank() if dist.is_initialized() else 0))
 
     os.makedirs(args.save_dir, exist_ok=True)
-    lm_config = MokioMindConfig(
+    lm_config = MindConfig(
         hidden_size=args.hidden_size,
         num_hidden_layers=args.num_hidden_layers,
         max_position_embeddings=args.max_seq_len + args.max_gen_len,

@@ -38,7 +38,7 @@ from torch.nn.parallel import DistributedDataParallel  # 分布式数据并行
 from torch.utils.data import DataLoader, DistributedSampler  # 数据加载
 
 # MokioMind相关组件
-from model.MokioModel import MokioMindConfig  # 模型配置
+from model.model import MindConfig  # 模型配置
 from dataset.lm_dataset import SFTDataset  # 监督微调数据集
 from model.model_lora import save_lora, apply_lora  # LoRA权重保存和应用
 from trainer.trainer_utils import (  # 训练工具函数
@@ -340,7 +340,7 @@ if __name__ == "__main__":
 
     # 📚 模型配置初始化
     # MokioMindConfig: 定义模型的超参数，如隐藏维度、层数、是否使用MoE
-    lm_config = MokioMindConfig(
+    lm_config = MindConfig(
         hidden_size=args.hidden_size,
         num_hidden_layers=args.num_hidden_layers,
         use_moe=bool(args.use_moe),

@@ -16,7 +16,7 @@ from torch.nn.parallel import DistributedDataParallel  # 分布式数据并行
 from torch.utils.data import DataLoader, DistributedSampler  # 数据加载
 
 # MokioMind相关组件
-from model.MokioModel import MokioMindConfig  # 模型配置
+from model.model import MindConfig  # 模型配置
 from dataset.lm_dataset import DPODataset  # DPO数据集
 from trainer.trainer_utils import (  # 训练工具函数
     get_lr,
@@ -291,7 +291,7 @@ if __name__ == "__main__":
 
     # ========== 2. 配置目录、模型参数、检查ckp ==========
     os.makedirs(args.save_dir, exist_ok=True)
-    lm_config = MokioMindConfig(
+    lm_config = MindConfig(
         hidden_size=args.hidden_size,
         num_hidden_layers=args.num_hidden_layers,
         use_moe=bool(args.use_moe),
