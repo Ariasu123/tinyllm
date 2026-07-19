@@ -1,14 +1,26 @@
 import argparse
-import random
+import os
 import warnings
-import numpy as np
+
 import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
-from model.model import MindConfig, MindCausalLM
-from model.model_lora import apply_lora, load_lora  
+from transformers import AutoModelForCausalLM, AutoTokenizer, TextStreamer
+
+from model.model import MindCausalLM, MindConfig
+from model.model_lora import apply_lora, load_lora
 from trainer.trainer_utils import setup_seed
 
 warnings.filterwarnings("ignore")
+
+# 项目根目录（eval.py 所在目录），权重路径统一基于它解析，
+# 避免依赖运行时 cwd（clone 后在任意目录执行都能找到 out/）。
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+
+
+def resolve_save_dir(save_dir):
+    """相对路径的 save_dir 锚定到项目根目录，绝对路径原样返回。"""
+    if os.path.isabs(save_dir):
+        return save_dir
+    return os.path.join(PROJECT_ROOT, save_dir)
 
 
 def init_model(args):
@@ -23,20 +35,29 @@ def init_model(args):
     # tokenizer 始终从 `load_from` 指定的位置读取，确保推理时分词方式与训练时一致。
     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
     if "model" in args.load_from:
-        # 如果使用的是本项目原生模型结构，需要先按配置实例化模型骨架，再手动加载权重。
-        model = MindCausalLM(
-            MindConfig(
+        save_dir = resolve_save_dir(args.save_dir)
+        # 优先使用训练时保存的完整结构配置（save_dir/config.json），
+        # 避免训练时改了其他结构参数导致 strict=True 加载失败；
+        # 命令行参数仍可覆盖其中三项。
+        config_path = os.path.join(save_dir, "config.json")
+        if os.path.exists(config_path):
+            config = MindConfig.from_pretrained(save_dir)
+            config.hidden_size = args.hidden_size
+            config.num_hidden_layers = args.num_hidden_layers
+            config.use_moe = bool(args.use_moe)
+            config.inference_rope_scaling = args.inference_rope_scaling
+        else:
+            # 无 config.json 时退化为仅按命令行参数重建结构。
+            config = MindConfig(
                 hidden_size=args.hidden_size,
                 num_hidden_layers=args.num_hidden_layers,
-                use_moe=bool(
-                    args.use_moe
-                ),  # ！修正：原缺少use_moe参数，MoE模型无法正确加载
+                use_moe=bool(args.use_moe),
                 inference_rope_scaling=args.inference_rope_scaling,
             )
-        )
+        model = MindCausalLM(config)
         # MoE 模型和普通模型的权重文件命名不同，用后缀区分。
         moe_suffix = "_moe" if hasattr(args, "use_moe") and args.use_moe else ""
-        ckp = f"./{args.save_dir}/{args.weight}_{args.hidden_size}{moe_suffix}.pth"
+        ckp = os.path.join(save_dir, f"{args.weight}_{args.hidden_size}{moe_suffix}.pth")
         model.load_state_dict(
             torch.load(ckp, map_location=args.device), strict=True
         )  # ！修正：原strict=False会静默忽略丢失/多余的权重键
@@ -46,36 +67,35 @@ def init_model(args):
             apply_lora(model)
             load_lora(
                 model,
-                f"./{args.save_dir}/lora/{args.lora_weight}_{args.hidden_size}.pth",
+                os.path.join(save_dir, "lora", f"{args.lora_weight}_{args.hidden_size}.pth"),
             )
     else:
         # 直接加载 Hugging Face 格式模型，适合外部模型或已导出的标准模型。
-        model = AutoModelForCausalLM.from_pretrained(
-            args.load_from, trust_remote_code=True
-        )
-    print(
-        f"Mind模型参数: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M(illion)"  # ！修正：原残留MiniMind命名
-    )
+        model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
+    print(f"TinyLLM模型参数: {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M(illion)")
     return model.eval().to(args.device), tokenizer
 
 
 def main():
     """执行推理/对话主流程。"""
-    parser = argparse.ArgumentParser(
-        description="Mind模型推理与对话"
-    )  # ！修正：原残留MiniMind命名
+    parser = argparse.ArgumentParser(description="TinyLLM模型推理与对话")
     parser.add_argument(
         "--load_from",
         default="model",
         type=str,
         help="模型加载路径（model=原生torch权重，其他路径=transformers格式）",
     )
-    parser.add_argument("--save_dir", default="out", type=str, help="模型权重目录")
+    parser.add_argument(
+        "--save_dir",
+        default="out",
+        type=str,
+        help="模型权重目录（相对路径锚定到项目根目录，默认 项目根/out）",
+    )
     parser.add_argument(
         "--weight",
         default="full_sft",
         type=str,
-        help="权重名称前缀（pretrain, full_sft, rlhf, reason, ppo_actor, grpo, spo）",
+        help="权重名称前缀（pretrain, full_sft, dpo, ppo_actor, grpo）",
     )
     parser.add_argument(
         "--lora_weight",
@@ -106,13 +126,13 @@ def main():
         "--inference_rope_scaling",
         default=False,
         action="store_true",
-        help="启用RoPE位置编码外推（4倍，仅解决位置编码问题）",
+        help="启用RoPE位置编码外推（YaRN，16倍，仅解决位置编码问题）",
     )
     parser.add_argument(
         "--max_new_tokens",
-        default=8192,
+        default=1024,
         type=int,
-        help="最大生成长度（注意：并非模型实际长文本能力）",
+        help="最大生成长度（默认1024；训练上下文只有512/1024，超出部分并非模型实际长文本能力）",
     )
     parser.add_argument(
         "--temperature",
@@ -120,14 +140,19 @@ def main():
         type=float,
         help="生成温度，控制随机性（0-1，越大越随机）",
     )
+    parser.add_argument("--top_p", default=0.85, type=float, help="nucleus采样阈值（0-1）")
     parser.add_argument(
-        "--top_p", default=0.85, type=float, help="nucleus采样阈值（0-1）"
-    )
-    parser.add_argument(
-        "--historys",
+        "--history",
         default=0,
         type=int,
         help="携带历史对话轮数（需为偶数，0表示不携带历史）",
+    )
+    parser.add_argument(
+        "--input_mode",
+        default=None,
+        type=int,
+        choices=[0, 1],
+        help="输入模式（0=自动测试/单轮，1=手动输入/多轮；默认None时交互询问）",
     )
     parser.add_argument(
         "--device",
@@ -154,7 +179,12 @@ def main():
     # `input_mode` 决定是跑预设问题，还是进入手动对话。
     conversation = []
     model, tokenizer = init_model(args)
-    input_mode = int(input("[0] 自动测试\n[1] 手动输入\n"))
+    # 未显式指定 --input_mode 时保持交互询问；指定后跳过 input()，适配无头环境。
+    input_mode = (
+        args.input_mode
+        if args.input_mode is not None
+        else int(input("[0] 自动测试\n[1] 手动输入\n"))
+    )
 
     # streamer 会在生成过程中把新 token 实时打印出来，形成“边生成边显示”的交互体验。
     streamer = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
@@ -169,7 +199,7 @@ def main():
             print(f"👶: {prompt}")
 
         # 如果启用了历史轮数，只保留最近若干轮对话，避免上下文无限增长。
-        conversation = conversation[-args.historys :] if args.historys else []
+        conversation = conversation[-args.history :] if args.history else []
         conversation.append({"role": "user", "content": prompt})
 
         # 构造 chat template 所需参数。
@@ -180,8 +210,6 @@ def main():
             "tokenize": False,
             "add_generation_prompt": True,
         }
-        if args.weight == "reason":
-            templates["enable_thinking"] = True  # 仅Reason模型使用
 
         # 非 pretrain 权重: 用 tokenizer 内置模板组织成对话输入
         # pretrain 权重: 直接在用户 prompt 前拼接 BOS

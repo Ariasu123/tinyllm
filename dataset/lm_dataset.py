@@ -1,11 +1,13 @@
-from torch.utils.data import Dataset
-import torch
 import os
 import random
+
+import torch
 from datasets import load_dataset
+from torch.utils.data import Dataset
 
 # 禁用 Hugging Face tokenizer 的多线程提示，避免训练时反复打印警告。
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
 
 def pre_processing_chat(conversations, add_system_ratio=0.2):
     """
@@ -19,22 +21,21 @@ def pre_processing_chat(conversations, add_system_ratio=0.2):
     """
     SYSTEM_PROMPTS = [
         "你是一个知识丰富的AI，尽力为用户提供准确的信息。",
-        "你是minimind，一个小巧但有用的语言模型。",
+        "你是 TinyLLM，一个小巧但有用的语言模型。",
         "你是一个专业的AI助手，请提供有价值的回答。",
-        "你是minimind，请尽力帮助用户解决问题。",
+        "你是 TinyLLM，请尽力帮助用户解决问题。",
         "你是一个可靠的AI，请给出准确的回答。",
         "You are a helpful AI assistant.",
-        "You are minimind, a lightweight intelligent assistant.",
+        "You are TinyLLM, a lightweight intelligent assistant.",
         "You are a friendly chatbot. Please answer the user's questions carefully.",
         "You are a knowledgeable AI. Try your best to provide accurate information.",
-        "You are minimind, a small but useful language model.",
+        "You are TinyLLM, a small but useful language model.",
     ]
     if conversations and conversations[0].get("role") != "system":
         if random.random() < add_system_ratio:
-            return [
-                {"role": "system", "content": random.choice(SYSTEM_PROMPTS)}
-            ] + conversations
+            return [{"role": "system", "content": random.choice(SYSTEM_PROMPTS)}] + conversations
     return conversations
+
 
 def post_processing_chat(prompt_content, empty_think_ratio=0.05):
     """
@@ -47,10 +48,7 @@ def post_processing_chat(prompt_content, empty_think_ratio=0.05):
       防止模型学到"无意义思考"的坏习惯。
     - 保留少量空思考块（empty_think_ratio = 5%），让模型也能处理该边界情况。
     """
-    if (
-        "<think>\n\n</think>\n\n" in prompt_content
-        and random.random() > empty_think_ratio
-    ):
+    if "<think>\n\n</think>\n\n" in prompt_content and random.random() > empty_think_ratio:
         prompt_content = prompt_content.replace("<think>\n\n</think>\n\n", "")
     return prompt_content
 
@@ -85,16 +83,14 @@ class PretrainDataset(Dataset):
             str(sample["text"]),
             add_special_tokens=False,
             max_length=self.max_length - 2,  # 预留 BOS + EOS 的位置
-            truncation=True, # 超过最大长度切割
+            truncation=True,  # 超过最大长度切割
         ).input_ids
 
         # Step 2：拼接 BOS + token序列 + EOS，构成完整序列
         tokens = [self.tokenizer.bos_token_id] + tokens + [self.tokenizer.eos_token_id]
 
         # Step 3：右侧用 PAD 补齐到 max_length，保证 batch 内等长
-        input_ids = tokens + [self.tokenizer.pad_token_id] * (
-            self.max_length - len(tokens)
-        )
+        input_ids = tokens + [self.tokenizer.pad_token_id] * (self.max_length - len(tokens))
         input_ids = torch.tensor(input_ids, dtype=torch.long)
 
         # Step 4：labels 与 input_ids 完全相同，但 PAD 位置置 -100，
@@ -103,9 +99,10 @@ class PretrainDataset(Dataset):
         labels[input_ids == self.tokenizer.pad_token_id] = -100
 
         # ！修正：返回 attention_mask，使 attention 层能屏蔽 padding token
-        # long()把true和false转化成0和1 
+        # long()把true和false转化成0和1
         attention_mask = (input_ids != self.tokenizer.pad_token_id).long()
         return input_ids, labels, attention_mask
+
 
 class SFTDataset(Dataset):
     def __init__(self, jsonl_path, tokenizer, max_length=1024):
@@ -120,9 +117,7 @@ class SFTDataset(Dataset):
         ).input_ids
         # 预先 tokenize assistant 回复的结束标记（EOS + "\n"）
         # 用于在 generate_labels 中定位每段 assistant 回复的结束位置
-        self.eos_id = tokenizer(
-            f"{tokenizer.eos_token}\n", add_special_tokens=False
-        ).input_ids
+        self.eos_id = tokenizer(f"{tokenizer.eos_token}\n", add_special_tokens=False).input_ids
 
     def __len__(self):
         return len(self.samples)
@@ -243,17 +238,13 @@ class DPODataset(Dataset):
         self.tokenizer = tokenizer
         self.max_length = max_length
         # pad_token_id 若不存在则回退到 0，保证补齐操作不会崩溃
-        self.padding = (
-            tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
-        )
+        self.padding = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
         # 与 SFTDataset 相同：预先 tokenize assistant 回复的起止标记，
         # 用于 generate_loss_mask 中精准定位 assistant 回复区间
         self.bos_id = tokenizer(
             f"{tokenizer.bos_token}assistant\n", add_special_tokens=False
         ).input_ids
-        self.eos_id = tokenizer(
-            f"{tokenizer.eos_token}\n", add_special_tokens=False
-        ).input_ids
+        self.eos_id = tokenizer(f"{tokenizer.eos_token}\n", add_special_tokens=False).input_ids
         self.samples = load_dataset("json", data_files=file_path, split="train")
 
     def __len__(self):
@@ -382,9 +373,7 @@ class RLAIFDataset(Dataset):
         self.bos_id = tokenizer(
             f"{tokenizer.bos_token}assistant", add_special_tokens=False
         ).input_ids
-        self.eos_id = tokenizer(
-            f"{tokenizer.eos_token}", add_special_tokens=False
-        ).input_ids
+        self.eos_id = tokenizer(f"{tokenizer.eos_token}", add_special_tokens=False).input_ids
 
     def __len__(self):
         return len(self.samples)
