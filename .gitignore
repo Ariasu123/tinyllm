@@ -8,3 +8,22 @@ wheels/
 
 # Virtual environments
 .venv
+
+# macOS
+.DS_Store
+
+# 训练产物
+out/
+checkpoints/
+*.pth
+
+# 数据集（体积大，单独下载，见 README）
+dataset/*.jsonl
+
+# 实验日志
+wandb/
+swanlog/
+
+# IDE
+.idea/
+.vscode/
