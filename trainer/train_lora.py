@@ -1,5 +1,5 @@
 """
-MokioMind LoRA (Low-Rank Adaptation) 微调脚本  # ！修正：原MiniMind改为MokioMind
+TinyLLM LoRA (Low-Rank Adaptation) 微调脚本  # ！修正：原MiniMind改为TinyLLM
 
 📚 LoRA 核心知识点：
 - 什么是LoRA：一种参数高效微调方法，只训练少量新增参数
@@ -24,32 +24,37 @@ import sys
 # 📚 Python模块系统
 # __package__: 显式声明当前模块所属的包
 # sys.path.append: 将项目根目录加入模块搜索路径，使得可以导入project内的模块
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DEFAULT_SAVE_DIR = os.path.join(PROJECT_ROOT, "out", "lora")
+
 __package__ = "trainer"
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.append(PROJECT_ROOT)
 
 import argparse  # 命令行参数解析
 import time  # 时间统计
 import warnings  # 警告控制
+from contextlib import nullcontext  # 上下文管理器（无操作占位符）
+
 import torch  # PyTorch深度学习框架
 import torch.distributed as dist  # 分布式训练支持
-from contextlib import nullcontext  # 上下文管理器（无操作占位符）
 from torch import optim  # 优化器
 from torch.nn.parallel import DistributedDataParallel  # 分布式数据并行
 from torch.utils.data import DataLoader, DistributedSampler  # 数据加载
 
-# MokioMind相关组件
-from model.model import MindConfig  # 模型配置
 from dataset.lm_dataset import SFTDataset  # 监督微调数据集
-from model.model_lora import save_lora, apply_lora  # LoRA权重保存和应用
+
+# TinyLLM相关组件
+from model.model import MindConfig  # 模型配置
+from model.model_lora import apply_lora, save_lora  # LoRA权重保存和应用
 from trainer.trainer_utils import (  # 训练工具函数
-    get_lr,
     Logger,
+    SkipBatchSampler,
+    get_lr,
+    init_distributed_mode,
+    init_model,
     is_main_process,
     lm_checkpoint,
-    init_distributed_mode,
     setup_seed,
-    init_model,
-    SkipBatchSampler,
 )
 
 # 忽略警告信息，保持输出清洁
@@ -172,9 +177,7 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
                 # 📚 wandb.log()
                 # 记录标量指标到WandB/SwanLab平台
                 # 可以在网页端实时查看训练曲线
-                wandb.log(
-                    {"loss": current_loss, "lr": current_lr, "epoch_Time": eta_min}
-                )
+                wandb.log({"loss": current_loss, "lr": current_lr, "epoch_Time": eta_min})
 
         # 📚 LoRA模型检查点保存
         # 每save_interval步或最后一步保存一次
@@ -184,14 +187,16 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
 
             # 📚 LoRA权重保存路径
             # 只保存LoRA的A和B矩阵，不保存整个模型
-            lora_save_path = (
-                f"{args.save_dir}/{args.lora_name}_{lm_config.hidden_size}.pth"
-            )
+            lora_save_path = f"{args.save_dir}/{args.lora_name}_{lm_config.hidden_size}.pth"
 
             # 📚 save_lora函数
             # 从模型中提取所有包含'lora'的参数并保存
             # 文件大小通常只有Full SFT的1-5%
             save_lora(model, lora_save_path)
+
+            # 同时保存训练时的结构配置（config.json），供 eval / 推理直接读取
+            raw_model = model.module if isinstance(model, DistributedDataParallel) else model
+            raw_model.config.save_pretrained(args.save_dir)
 
             # 📚 完整训练状态保存
             # 保存模型、优化器、scaler、训练进度等
@@ -205,7 +210,7 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
                 epoch=epoch,
                 step=step,
                 wandb=wandb,
-                save_dir="../checkpoints",
+                save_dir=checkpoint_dir,
             )
 
             model.train()  # 恢复训练模式
@@ -215,14 +220,12 @@ if __name__ == "__main__":
     # 📚 命令行参数解析
     # argparse: Python标准库，用于解析命令行参数
     # 提供默认值和帮助信息，便于用户配置训练参数
-    parser = argparse.ArgumentParser(description="MokioMind LoRA Fine-tuning")
+    parser = argparse.ArgumentParser(description="TinyLLM LoRA Fine-tuning")
 
     # 📚 模型保存相关参数
     # save_dir: 指定LoRA权重和检查点的保存目录
     # lora_name: LoRA权重的标识符，用于区分不同任务的LoRA适配器
-    parser.add_argument(
-        "--save_dir", type=str, default="../out/lora", help="模型保存目录"
-    )
+    parser.add_argument("--save_dir", type=str, default=DEFAULT_SAVE_DIR, help="模型保存目录")
     parser.add_argument(
         "--lora_name",
         type=str,
@@ -254,9 +257,7 @@ if __name__ == "__main__":
     # accumulation_steps: 梯度累积步数，模拟更大的batch size
     # grad_clip: 梯度裁剪阈值，防止梯度爆炸
     parser.add_argument("--num_workers", type=int, default=1, help="数据加载线程数")
-    parser.add_argument(
-        "--accumulation_steps", type=int, default=1, help="梯度累积步数"
-    )
+    parser.add_argument("--accumulation_steps", type=int, default=1, help="梯度累积步数")
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
 
     # 📚 日志和保存配置
@@ -272,9 +273,7 @@ if __name__ == "__main__":
     # use_moe: 是否使用Mixture of Experts架构，提高模型效率
     parser.add_argument("--hidden_size", default=512, type=int, help="隐藏层维度")
     parser.add_argument("--num_hidden_layers", default=8, type=int, help="隐藏层数量")
-    parser.add_argument(
-        "--max_seq_len", default=512, type=int, help="训练的最大截断长度"
-    )
+    parser.add_argument("--max_seq_len", default=512, type=int, help="训练的最大截断长度")
     parser.add_argument(
         "--use_moe",
         default=0,
@@ -290,7 +289,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_path",
         type=str,
-        default="../dataset/lora_identity.jsonl",
+        default=os.path.join(PROJECT_ROOT, "dataset", "lora_identity.jsonl"),
         help="LoRA训练数据路径",
     )
     parser.add_argument(
@@ -311,10 +310,9 @@ if __name__ == "__main__":
     # use_wandb: 是否启用WandB/SwanLab进行实验跟踪
     # wandb_project: WandB项目的名称，用于组织实验
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
-    parser.add_argument(
-        "--wandb_project", type=str, default="MokioMind-LoRA", help="wandb项目名"
-    )
+    parser.add_argument("--wandb_project", type=str, default="TinyLLM-LoRA", help="wandb项目名")
     args = parser.parse_args()
+    checkpoint_dir = os.path.join(args.save_dir, "checkpoints")
 
     # ========== 1. 初始化环境和随机种子 ==========
     # 📚 分布式训练初始化
@@ -339,7 +337,7 @@ if __name__ == "__main__":
     os.makedirs(args.save_dir, exist_ok=True)
 
     # 📚 模型配置初始化
-    # MokioMindConfig: 定义模型的超参数，如隐藏维度、层数、是否使用MoE
+    # TinyLLMConfig: 定义模型的超参数，如隐藏维度、层数、是否使用MoE
     lm_config = MindConfig(
         hidden_size=args.hidden_size,
         num_hidden_layers=args.num_hidden_layers,
@@ -350,7 +348,7 @@ if __name__ == "__main__":
     # lm_checkpoint(): 检查是否存在可用的检查点
     # 如果from_resume=1，则尝试加载之前的训练状态
     ckp_data = (
-        lm_checkpoint(lm_config, weight=args.lora_name, save_dir="../checkpoints")
+        lm_checkpoint(lm_config, weight=args.lora_name, save_dir=checkpoint_dir)
         if args.from_resume == 1
         else None
     )
@@ -368,9 +366,7 @@ if __name__ == "__main__":
     # 📚 自动混合精度上下文
     # autocast: 自动选择合适的精度进行计算
     # CPU模式下使用nullcontext（无操作）
-    autocast_ctx = (
-        nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
-    )
+    autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
 
     # ========== 4. 配置wandb ==========
     # 📚 实验跟踪初始化
@@ -387,16 +383,21 @@ if __name__ == "__main__":
 
         # 📚 实验名称生成
         # 包含关键参数，便于识别不同的实验配置
-        wandb_run_name = f"MokioMind-LoRA-{args.lora_name}-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LR-{args.learning_rate}"
-        wandb.init(
-            project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume
-        )
+        wandb_run_name = f"TinyLLM-LoRA-{args.lora_name}-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LR-{args.learning_rate}"
+        wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
 
     # ========== 5. 定义模型、应用LoRA、冻结非LoRA参数 ==========
     # 📚 模型初始化
     # init_model(): 加载预训练模型和tokenizer
     # from_weight指定基础权重文件
-    model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
+    # 注意：from_weight（如 full_sft）的权重文件保存在项目根的 out/ 目录，
+    # 而不是 LoRA 自己的 save_dir（out/lora），所以这里显式指向基础 out 目录。
+    model, tokenizer = init_model(
+        lm_config,
+        args.from_weight,
+        save_dir=os.path.join(PROJECT_ROOT, "out"),
+        device=args.device,
+    )
 
     # 📚 应用LoRA适配器
     # apply_lora(): 在模型中注入LoRA参数
@@ -407,9 +408,7 @@ if __name__ == "__main__":
     # 计算总参数量和LoRA参数量
     # LoRA参数通常只占总参数的1-5%
     total_params = sum(p.numel() for p in model.parameters())
-    lora_params_count = sum(
-        p.numel() for name, p in model.named_parameters() if "lora" in name
-    )
+    lora_params_count = sum(p.numel() for name, p in model.named_parameters() if "lora" in name)
     Logger(f"LLM 总参数量: {total_params / 1e6:.3f} M")
     Logger(f"LoRA 参数量: {lora_params_count / 1e6:.3f} M")
     Logger(f"LoRA 参数占比: {lora_params_count / total_params * 100:.2f}%")

@@ -2,52 +2,57 @@ import os
 import sys
 
 # 📚 Python模块系统
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DEFAULT_SAVE_DIR = os.path.join(PROJECT_ROOT, "out")
+
 __package__ = "trainer"
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.append(PROJECT_ROOT)
 
 import argparse  # 命令行参数解析
 import re  # 正则表达式，用于奖励计算
 import warnings  # 警告控制
+from contextlib import nullcontext  # 上下文管理器
+
 import torch  # PyTorch深度学习框架
 import torch.distributed as dist  # 分布式训练支持
 import torch.nn.functional as F  # 神经网络函数
-from transformers import AutoTokenizer  # HuggingFace分词器
-from contextlib import nullcontext  # 上下文管理器
-from torch import optim, nn  # 优化器和神经网络
+from torch import nn, optim  # 优化器和神经网络
 from torch.nn.parallel import DistributedDataParallel  # 分布式并行
-from torch.utils.data import DataLoader, DistributedSampler  # 数据加载
 from torch.nn.utils import clip_grad_norm_  # 梯度裁剪
 from torch.optim.lr_scheduler import CosineAnnealingLR  # 余弦退火学习率调度
-from transformers import AutoModel  # HuggingFace模型加载
-from model.model import MindConfig, MindCausalLM  # MiniMind模型
+from torch.utils.data import DataLoader, DistributedSampler  # 数据加载
+from transformers import (
+    AutoModel,  # HuggingFace模型加载
+    AutoTokenizer,  # HuggingFace分词器
+)
+
 from dataset.lm_dataset import RLAIFDataset  # RL数据集
+from model.model import MindCausalLM, MindConfig  # TinyLLM模型
 from trainer.trainer_utils import (  # 训练工具函数
     Logger,
+    SkipBatchSampler,
+    init_distributed_mode,
+    init_model,
     is_main_process,
     lm_checkpoint,
-    init_distributed_mode,
     setup_seed,
-    SkipBatchSampler,
-    init_model,
 )
 
 warnings.filterwarnings("ignore")
 # ==========Critic Model部分==========
 
 
-class CriticModel(MokioMindForCausalLM):
+class CriticModel(MindCausalLM):
     def __init__(self, params):
         super().__init__(params)
         # 价值头，用于输出每个token位置的状态价值
         self.value_head = nn.Linear(params.hidden_size, 1)
 
     def forward(self, input_ids=None, attention_mask=None, **kwargs):
-        outputs = self.model(
-            input_ids=input_ids, attention_mask=attention_mask, **kwargs
-        )
-        hidden_states = self.model.norm(outputs[0])
-
-        values = self.value_head(hidden_states).squeeze(-1)
+        outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
+        # MindModel.forward 返回前已对 hidden_states 做过 norm，这里不能二次 norm，
+        # 直接取最后一层隐藏状态送入价值头即可。
+        values = self.value_head(outputs[0]).squeeze(-1)
         return values
 
 
@@ -60,9 +65,7 @@ def calculate_rewards(prompts, responses, reward_model, reward_tokenizer):
         pattern2 = r"^<think>\n.*?\n</think>\n\n<answer>\n.*?\n</answer>$"
         # 通过正则表达式计算奖励，如果回答符合格式则奖励0.5，否则0.0
         matches_pattern = [re.match(pattern, response, re.S) for response in responses]
-        matches_pattern2 = [
-            re.match(pattern2, response, re.S) for response in responses
-        ]
+        matches_pattern2 = [re.match(pattern2, response, re.S) for response in responses]
 
         format_rewards = []
         for match_pattern, match_pattern2 in zip(matches_pattern, matches_pattern2):
@@ -95,14 +98,13 @@ def calculate_rewards(prompts, responses, reward_model, reward_tokenizer):
     if args.reasoning == 1:
         rewards = reasoning_model_reward(rewards)
     # ==========Reward模型评分部分==========
-    with torch.no_grad():
+    # 推理性质的打分：不需要梯度，包上 autocast 保持与训练前向一致的精度
+    with torch.no_grad(), autocast_ctx:
         reward_model_scores = []
         for prompt, response in zip(prompts, responses):
             pattern = r"<\|im_start\|>(system|user|assistant)\s+(.*?)<\|im_end\|>"
             matches = re.findall(pattern, prompt, re.DOTALL)
-            messages = [
-                {"role": role, "content": content.strip()} for role, content in matches
-            ]
+            messages = [{"role": role, "content": content.strip()} for role, content in matches]
 
             tmp_chat = messages + [{"role": "assistant", "content": response}]
             score = reward_model.get_score(
@@ -117,9 +119,7 @@ def calculate_rewards(prompts, responses, reward_model, reward_tokenizer):
                 if answer_match:
                     answer_content = answer_match.group(1).strip()
                     # 对answer内容单独计算reward
-                    tmp_chat = messages + [
-                        {"role": "assistant", "content": answer_content}
-                    ]
+                    tmp_chat = messages + [{"role": "assistant", "content": answer_content}]
                     answer_score = reward_model.get_score(reward_tokenizer, tmp_chat)
                     answer_score = max(min(answer_score, scale), -scale)
                     # 📚 加权组合
@@ -152,7 +152,7 @@ def ppo_train_epoch(
 
     for step, batch in enumerate(loader, start=start_step + 1):
         prompts = batch["prompt"]
-        # 编码输入
+        # 编码输入（tokenizer 为左 padding，prompt 前面的位置是 pad token）
         enc = tokenizer(
             prompts,
             return_tensors="pt",
@@ -160,10 +160,12 @@ def ppo_train_epoch(
             truncation=True,
             max_length=args.max_seq_len,
         ).to(args.device)
-        # 计算每个prompt的长度（用于后续处理）
-        prompt_lengths = enc.attention_mask.sum(dim=1)
+        # 左 padding 下所有样本的 prompt 右端对齐，response 起点固定为输入序列长度，
+        # 不能用 attention_mask.sum()（有效长度）从左边数来切片。
+        resp_start = enc.input_ids.shape[1]
 
-        with torch.no_grad():
+        # generate 属于推理，不需要梯度；包上 autocast 与训练前向保持一致的精度
+        with torch.no_grad(), autocast_ctx:
             model_for_gen = (
                 actor_model.module
                 if isinstance(actor_model, DistributedDataParallel)
@@ -181,20 +183,20 @@ def ppo_train_epoch(
             )
 
         # 解码生成的响应
+        # generate 的输出 = 原输入序列（含左侧 pad）+ 新生成 token，
+        # 因此 response 的起点与 padding 无关，固定为 enc.input_ids.shape[1]。
         responses_text = [
-            tokenizer.decode(gen_out[i, prompt_lengths[i] :], skip_special_tokens=True)
-            for i in range(len(prompts))
+            tokenizer.decode(seq, skip_special_tokens=True) for seq in gen_out[:, resp_start:]
         ]
 
         # 计算奖励
-        rewards = calculate_rewards(
-            prompts, responses_text, reward_model, reward_tokenizer
-        )
+        rewards = calculate_rewards(prompts, responses_text, reward_model, reward_tokenizer)
 
         # 创建一个mask，用于标记哪些位置上是有效token
         full_mask = (gen_out != tokenizer.pad_token_id).long()
-        # critic模型进行价值估计
-        value_seq = critic_model(input_ids=gen_out, attention_mask=full_mask)
+        # critic模型进行价值估计（训练前向，包上 autocast）
+        with autocast_ctx:
+            value_seq = critic_model(input_ids=gen_out, attention_mask=full_mask)
         # 拿到最后一个非pad位置的索引
         last_indices = full_mask.sum(dim=1) - 1
         # 获取每条序列最后token的value
@@ -203,23 +205,21 @@ def ppo_train_epoch(
         advantages = rewards - values.detach()  # [B]
 
         # 计算actor log，表示actor对这个答案的“信心”
-        # 先生成logits
-        logits = actor_model(
-            input_ids=gen_out, attention_mask=full_mask
-        ).logits  # [B, L, V]
+        # 先生成logits（训练前向，包上 autocast）
+        with autocast_ctx:
+            actor_res = actor_model(input_ids=gen_out, attention_mask=full_mask)
+        logits = actor_res.logits  # [B, L, V]
         # label是生成的token序列，去掉第一个token（因为logits是预测下一个token的概率）
         labels = gen_out[:, 1:].clone()
         # 使用log_softmax计算log概率
         logp_tokens = (
-            F.log_softmax(logits[:, :-1, :], dim=-1)
-            .gather(2, labels.unsqueeze(-1))
-            .squeeze(-1)
+            F.log_softmax(logits[:, :-1, :], dim=-1).gather(2, labels.unsqueeze(-1)).squeeze(-1)
         )  # [B, L-1]
         seq_len = gen_out.size(1) - 1
-        # 只关心response部分的概率，所以要把prompts部分的mask掉
-        resp_mask = torch.arange(seq_len, device=gen_out.device).unsqueeze(
-            0
-        ) >= prompt_lengths.unsqueeze(1)
+        # 只关心response部分的概率，所以要把prompts部分的mask掉。
+        # logp_tokens[:, j] 是对 gen_out[:, j+1] 的预测，存在一位 shift：
+        # response 从 gen_out[:, resp_start] 开始，对应的 logp 下标从 resp_start - 1 开始。
+        resp_mask = torch.arange(seq_len, device=gen_out.device).unsqueeze(0) >= (resp_start - 1)
 
         final_mask = resp_mask & (~labels.eq(tokenizer.pad_token_id))
         # 把所有response部分的log概率加起来，得到每条序列的总log概率
@@ -227,7 +227,8 @@ def ppo_train_epoch(
 
         # 计算old和ref log的概率
         # old用于防止策略更新过大，ref用于计算KL惩罚，防止模型忘本
-        with torch.no_grad():
+        # 推理性质的前向：不需要梯度，包上 autocast
+        with torch.no_grad(), autocast_ctx:
             old_logits = old_actor_model(
                 input_ids=gen_out, attention_mask=full_mask
             ).logits  # [B, P+R, V]
@@ -256,8 +257,7 @@ def ppo_train_epoch(
         # PPO裁剪损失
         surr1 = ratio * advantages  # [B]
         surr2 = (
-            torch.clamp(ratio, 1.0 - args.clip_epsilon, 1.0 + args.clip_epsilon)
-            * advantages
+            torch.clamp(ratio, 1.0 - args.clip_epsilon, 1.0 + args.clip_epsilon) * advantages
         )  # [B]
         policy_loss = -torch.min(surr1, surr2).mean()
 
@@ -265,6 +265,13 @@ def ppo_train_epoch(
         value_loss = F.mse_loss(values, rewards)
         # 总损失
         loss = policy_loss + args.vf_coef * value_loss + args.kl_coef * kl_ref  # scalar
+        # MoE 辅助损失（aux_loss 不存在或为 None 时跳过，保持 dense 兼容）
+        aux_loss = getattr(actor_res, "aux_loss", None)
+        if aux_loss is not None:
+            loss = loss + aux_loss
+        # 梯度累积：与其他训练脚本一致，loss 先除以累积步数再 backward，
+        # 使累积窗口内的等效梯度规模与一个大 batch 接近。
+        loss = loss / args.accumulation_steps
         loss.backward()
 
         # 更新参数
@@ -327,9 +334,7 @@ def ppo_train_epoch(
                 if isinstance(actor_model, DistributedDataParallel)
                 else actor_model.state_dict()
             )
-            old_actor_model.load_state_dict(
-                {k: v.detach().cpu() for k, v in state_dict.items()}
-            )
+            old_actor_model.load_state_dict({k: v.detach().cpu() for k, v in state_dict.items()})
             old_actor_model.to(args.device)
 
         # 📚 模型保存
@@ -344,6 +349,14 @@ def ppo_train_epoch(
             )
             torch.save({k: v.half() for k, v in actor_state.items()}, ckp)
 
+            # 同时保存训练时的结构配置（config.json），供 eval / 推理直接读取
+            config_model = (
+                actor_model.module
+                if isinstance(actor_model, DistributedDataParallel)
+                else actor_model
+            )
+            config_model.config.save_pretrained(args.save_dir)
+
             # 使用 lm_checkpoint 保存完整状态（包括 critic）
             lm_checkpoint(
                 lm_config,
@@ -353,7 +366,7 @@ def ppo_train_epoch(
                 epoch=epoch,
                 step=step,
                 wandb=wandb,
-                save_dir="../checkpoints",
+                save_dir=checkpoint_dir,
                 scheduler=actor_scheduler,
                 critic_model=critic_model,
                 critic_optimizer=critic_optimizer,
@@ -365,7 +378,7 @@ def ppo_train_epoch(
 if __name__ == "__main__":
     """
     PPO主函数：近端策略优化脚本的入口点
-    
+
     📚 PPO训练架构：
     1. Actor模型：生成策略，输出动作概率
     2. Critic模型：价值函数，估计状态价值
@@ -375,26 +388,18 @@ if __name__ == "__main__":
     """
 
     # 📚 命令行参数解析
-    parser = argparse.ArgumentParser(
-        description="MokioMind PPO (Proximal Policy Optimization)"
-    )
+    parser = argparse.ArgumentParser(description="TinyLLM PPO (Proximal Policy Optimization)")
 
     # ========== 基础训练参数 ==========
-    parser.add_argument("--save_dir", type=str, default="../out", help="模型保存目录")
-    parser.add_argument(
-        "--save_weight", default="ppo_actor", type=str, help="保存权重的前缀名"
-    )
+    parser.add_argument("--save_dir", type=str, default=DEFAULT_SAVE_DIR, help="模型保存目录")
+    parser.add_argument("--save_weight", default="ppo_actor", type=str, help="保存权重的前缀名")
     parser.add_argument("--epochs", type=int, default=1, help="训练轮数")
-    parser.add_argument(
-        "--batch_size", type=int, default=2, help="batch size（PPO batch较小）"
-    )
+    parser.add_argument("--batch_size", type=int, default=2, help="batch size（PPO batch较小）")
 
     # 📚 PPO学习率设置
     # PPO学习率通常很小，避免策略剧烈变化
     parser.add_argument("--learning_rate", type=float, default=8e-8, help="Actor学习率")
-    parser.add_argument(
-        "--critic_learning_rate", type=float, default=8e-8, help="Critic学习率"
-    )
+    parser.add_argument("--critic_learning_rate", type=float, default=8e-8, help="Critic学习率")
 
     # ========== 硬件配置 ==========
     parser.add_argument(
@@ -407,9 +412,7 @@ if __name__ == "__main__":
     parser.add_argument("--num_workers", type=int, default=1, help="数据加载线程数")
 
     # ========== 训练策略 ==========
-    parser.add_argument(
-        "--accumulation_steps", type=int, default=1, help="梯度累积步数"
-    )
+    parser.add_argument("--accumulation_steps", type=int, default=1, help="梯度累积步数")
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=1, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=10, help="模型保存间隔")
@@ -433,7 +436,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_path",
         type=str,
-        default="../dataset/rlaif-mini.jsonl",
+        default=os.path.join(PROJECT_ROOT, "dataset", "rlaif-mini.jsonl"),
         help="RLAIF数据路径",
     )
 
@@ -448,10 +451,11 @@ if __name__ == "__main__":
     parser.add_argument("--kl_coef", type=float, default=0.02, help="KL散度惩罚系数")
 
     # 📚 推理模型配置
+    # 默认为 0：base_weight 使用 full_sft（仓库没有产出 reason 权重的训练脚本）
     parser.add_argument(
         "--reasoning",
         type=int,
-        default=1,
+        default=0,
         choices=[0, 1],
         help="推理模型类型（0=普通模型，1=推理模型）",
     )
@@ -463,8 +467,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--reward_model_path",
         type=str,
-        default="../../internlm2-1_8b-reward",
-        help="Reward模型路径",
+        default="internlm/internlm2-1_8b-reward",
+        help="Reward模型路径（本地路径或 HuggingFace hub id）",
     )
 
     parser.add_argument(
@@ -477,11 +481,10 @@ if __name__ == "__main__":
 
     # ========== 实验跟踪 ==========
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
-    parser.add_argument(
-        "--wandb_project", type=str, default="MokioMind-PPO", help="wandb项目名"
-    )
+    parser.add_argument("--wandb_project", type=str, default="TinyLLM-PPO", help="wandb项目名")
 
     args = parser.parse_args()
+    checkpoint_dir = os.path.join(args.save_dir, "checkpoints")
     # ========== 1. 初始化环境和随机种子 ==========
     local_rank = init_distributed_mode()
     if dist.is_initialized():
@@ -496,7 +499,7 @@ if __name__ == "__main__":
         use_moe=bool(args.use_moe),
     )
     ckp_data = (
-        lm_checkpoint(lm_config, weight=args.save_weight, save_dir="../checkpoints")
+        lm_checkpoint(lm_config, weight=args.save_weight, save_dir=checkpoint_dir)
         if args.from_resume == 1
         else None
     )
@@ -504,9 +507,7 @@ if __name__ == "__main__":
     # ========== 3. 设置混合精度 ==========
     device_type = "cuda" if "cuda" in args.device else "cpu"
     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
-    autocast_ctx = (
-        nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
-    )
+    autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
 
     # ========== 4. 配置wandb ==========
     wandb = None
@@ -515,26 +516,30 @@ if __name__ == "__main__":
 
         wandb_id = ckp_data.get("wandb_id") if ckp_data else None
         resume = "must" if wandb_id else None
-        wandb_run_name = f"MokioMind-PPO-Epoch-{args.epochs}-BS-{args.batch_size}-LR-{args.learning_rate}"
-        wandb.init(
-            project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume
+        wandb_run_name = (
+            f"TinyLLM-PPO-Epoch-{args.epochs}-BS-{args.batch_size}-LR-{args.learning_rate}"
         )
+        wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
     # ========== 5. 初始化模型和数据 ==========
     # 📚 PPO模型架构
     base_weight = "reason" if args.reasoning == 1 else "full_sft"
 
     # 📚 Actor模型（策略模型）
-    actor_model, tokenizer = init_model(lm_config, base_weight, device=args.device)
+    actor_model, tokenizer = init_model(
+        lm_config, base_weight, save_dir=args.save_dir, device=args.device
+    )
     tokenizer.padding_side = "left"  # PPO需要左侧padding
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
     # 📚 Old Actor模型（用于重要性采样）
-    old_actor_model, _ = init_model(lm_config, base_weight, device=args.device)
+    old_actor_model, _ = init_model(
+        lm_config, base_weight, save_dir=args.save_dir, device=args.device
+    )
     old_actor_model = old_actor_model.eval().requires_grad_(False)
 
     # 📚 Reference模型（用于KL惩罚）
-    ref_model, _ = init_model(lm_config, base_weight, device=args.device)
+    ref_model, _ = init_model(lm_config, base_weight, save_dir=args.save_dir, device=args.device)
     ref_model = ref_model.eval().requires_grad_(False)
 
     # 📚 Critic模型（价值函数）
@@ -550,9 +555,7 @@ if __name__ == "__main__":
         args.reward_model_path, torch_dtype=torch.float16, trust_remote_code=True
     )
     reward_model = reward_model.to(args.device).eval().requires_grad_(False)
-    reward_tokenizer = AutoTokenizer.from_pretrained(
-        args.reward_model_path, trust_remote_code=True
-    )
+    reward_tokenizer = AutoTokenizer.from_pretrained(args.reward_model_path, trust_remote_code=True)
 
     # 📚 数据和优化器
     train_ds = RLAIFDataset(
@@ -560,12 +563,8 @@ if __name__ == "__main__":
     )
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
     actor_optimizer = optim.AdamW(actor_model.parameters(), lr=args.learning_rate)
-    critic_optimizer = optim.AdamW(
-        critic_model.parameters(), lr=args.critic_learning_rate
-    )
-    loader_for_count = DataLoader(
-        train_ds, batch_size=args.batch_size, sampler=train_sampler
-    )
+    critic_optimizer = optim.AdamW(critic_model.parameters(), lr=args.critic_learning_rate)
+    loader_for_count = DataLoader(train_ds, batch_size=args.batch_size, sampler=train_sampler)
     iters = len(loader_for_count)
     total_optimizer_steps = max(1, (iters // args.accumulation_steps) * args.epochs)
     actor_scheduler = CosineAnnealingLR(

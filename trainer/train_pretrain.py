@@ -1,7 +1,6 @@
 import os
 import sys
 
-
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_SAVE_DIR = os.path.join(PROJECT_ROOT, "out")
 
@@ -11,24 +10,25 @@ sys.path.append(PROJECT_ROOT)
 import argparse  # 命令行参数解析
 import time  # 时间统计
 import warnings  # 警告控制
+from contextlib import nullcontext  # 上下文管理器
+
 import torch
 import torch.distributed as dist  # 分布式训练支持
-from contextlib import nullcontext  # 上下文管理器
 from torch import optim  # 优化器
 from torch.nn.parallel import DistributedDataParallel  # 分布式数据并行
 from torch.utils.data import DataLoader, DistributedSampler  # 数据加载器
 
-from model.model import MindConfig
 from dataset.lm_dataset import PretrainDataset
+from model.model import MindConfig
 from trainer.trainer_utils import (  # 训练工具函数
-    get_lr,
     Logger,
+    SkipBatchSampler,
+    get_lr,
+    init_distributed_mode,
+    init_model,
     is_main_process,
     lm_checkpoint,
-    init_distributed_mode,
     setup_seed,
-    init_model,
-    SkipBatchSampler,
 )
 
 # 忽略警告信息，保持输出清洁
@@ -82,16 +82,13 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
     # 这样做的原因是:
     # 1. 日志展示时 step 从 1 开始更直观；
     # 2. 断点续训时，如果前面已经训练过若干 step，这里可以无缝接着编号往下走。
-    for step, (input_ids, labels, attention_mask) in enumerate(
-        loader, start=start_step + 1
-    ):
+    for step, (input_ids, labels, attention_mask) in enumerate(loader, start=start_step + 1):
         # 将一个 batch 中的所有输入张量移动到目标设备。
         # 这里通常是 GPU，也可能在调试场景下是 CPU。
         # 如果不显式 `.to(args.device)`，模型和数据不在同一设备上会直接报错。
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
         attention_mask = attention_mask.to(args.device)
-
 
         # - `epoch * iters` 表示前面完整 epoch 大约已经走过的步数`+ step` 表示当前 epoch 内已经进行到第几步
         # `args.epochs * iters`:- 表示整个训练过程计划执行的总步数，用作学习率衰减的分母
@@ -109,9 +106,7 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
             # 自动计算语言模型的训练 loss。
             # 同时把 attention_mask 传进去，确保 padding 位置不会参与有效计算，
             # 也避免因无效 token 干扰注意力分布。
-            res = model(
-                input_ids, labels=labels, attention_mask=attention_mask
-            )
+            res = model(input_ids, labels=labels, attention_mask=attention_mask)
 
             # 总 loss 由两部分组成:
             # 1. `res.loss`: 主任务损失，通常是语言模型的交叉熵损失
@@ -183,9 +178,7 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
             # 如果启用了实验跟踪，同时把关键指标上报到 wandb / swanlab。
             # 这样训练过程就可以在外部面板中可视化查看。
             if wandb:
-                wandb.log(
-                    {"loss": current_loss, "lr": current_lr, "epoch_Time": eta_min}
-                )
+                wandb.log({"loss": current_loss, "lr": current_lr, "epoch_Time": eta_min})
 
         # 按固定间隔保存模型，或者在本轮最后一步强制保存一次。
         # 保存操作只在主进程执行，避免 DDP 多个进程同时写同一路径。
@@ -195,9 +188,7 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
             model.eval()
 
             # 如果模型启用了 MoE，则在权重文件名中加后缀，避免与普通模型混淆。
-            moe_suffix = (
-                "_moe" if hasattr(lm_config, "use_moe") and lm_config.use_moe else ""
-            )
+            moe_suffix = "_moe" if hasattr(lm_config, "use_moe") and lm_config.use_moe else ""
             ckp = f"{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth"
 
             # DDP 包裹后的模型真实参数存放在 `model.module` 中；
@@ -212,6 +203,15 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
             # 但为了稳妥续训，完整 checkpoint 仍然会另外保存一份原始训练状态。
             state_dict = {k: v.half() for k, v in state_dict.items()}
             torch.save(state_dict, ckp)
+
+            # 同时保存训练时的结构配置（config.json），供 eval / 推理直接读取。
+            # DDP 时真正的模型在 model.module 中。
+            config_model = (
+                model.module
+                if isinstance(model, torch.nn.parallel.DistributedDataParallel)
+                else model
+            )
+            config_model.config.save_pretrained(args.save_dir)
 
             # 保存完整训练现场，包括:
             # - 模型参数
@@ -241,12 +241,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Mind Pretraining")
 
     # ========== 基础训练参数 ==========
-    parser.add_argument(
-        "--save_dir", type=str, default=DEFAULT_SAVE_DIR, help="模型保存目录"
-    )
-    parser.add_argument(
-        "--save_weight", default="pretrain", type=str, help="保存权重的前缀名"
-    )
+    parser.add_argument("--save_dir", type=str, default=DEFAULT_SAVE_DIR, help="模型保存目录")
+    parser.add_argument("--save_weight", default="pretrain", type=str, help="保存权重的前缀名")
     parser.add_argument(
         "--epochs", type=int, default=1, help="训练轮数（建议1轮zero或2-6轮充分训练）"
     )
@@ -264,9 +260,7 @@ if __name__ == "__main__":
     parser.add_argument("--num_workers", type=int, default=1, help="数据加载线程数")
 
     # ========== 训练策略参数 ==========
-    parser.add_argument(
-        "--accumulation_steps", type=int, default=8, help="梯度累积步数"
-    )
+    parser.add_argument("--accumulation_steps", type=int, default=8, help="梯度累积步数")
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=100, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=100, help="模型保存间隔")
@@ -274,9 +268,7 @@ if __name__ == "__main__":
     # ========== 模型架构参数 ==========
     parser.add_argument("--hidden_size", default=512, type=int, help="隐藏层维度")
     parser.add_argument("--num_hidden_layers", default=8, type=int, help="隐藏层数量")
-    parser.add_argument(
-        "--max_seq_len", default=512, type=int, help="训练的最大截断长度"
-    )
+    parser.add_argument("--max_seq_len", default=512, type=int, help="训练的最大截断长度")
     parser.add_argument(
         "--use_moe",
         default=0,
@@ -289,7 +281,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_path",
         type=str,
-        default="dataset/pretrain_t2t_mini.jsonl",  
+        default=os.path.join(PROJECT_ROOT, "dataset", "pretrain_t2t_mini.jsonl"),
         help="预训练数据路径",
     )
     parser.add_argument(
@@ -308,9 +300,7 @@ if __name__ == "__main__":
 
     # ========== 实验跟踪参数 ==========
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
-    parser.add_argument(
-        "--wandb_project", type=str, default="MokioMind-Pretrain", help="wandb项目名"
-    )
+    parser.add_argument("--wandb_project", type=str, default="TinyLLM-Pretrain", help="wandb项目名")
 
     # 解析命令行参数
     args = parser.parse_args()
@@ -342,7 +332,7 @@ if __name__ == "__main__":
     """
     os.makedirs(args.save_dir, exist_ok=True)  # 确保保存目录存在
 
-    # 创建MiniMind模型配置
+    # 创建TinyLLM模型配置
     lm_config = MindConfig(
         hidden_size=args.hidden_size,
         num_hidden_layers=args.num_hidden_layers,
@@ -352,9 +342,7 @@ if __name__ == "__main__":
     # 📚 断点续训知识点
     # 如果开启了断点续训，尝试加载之前的训练状态
     ckp_data = (
-        lm_checkpoint(
-            lm_config, weight=args.save_weight, save_dir=checkpoint_dir
-        )
+        lm_checkpoint(lm_config, weight=args.save_weight, save_dir=checkpoint_dir)
         if args.from_resume == 1
         else None
     )
@@ -371,9 +359,7 @@ if __name__ == "__main__":
 
     # 📚 上下文管理器知识点
     # CPU不支持autocast，使用nullcontext作为空操作
-    autocast_ctx = (
-        nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
-    )
+    autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
 
     # ========== 4. 配置WandB实验跟踪 ==========
     """
@@ -393,15 +379,13 @@ if __name__ == "__main__":
         resume = "must" if wandb_id else None  # 必须恢复到指定实验
 
         # 构建实验名称，包含关键超参数
-        wandb_run_name = f"MokioMind-Pretrain-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LearningRate-{args.learning_rate}"
-        wandb.init(
-            project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume
-        )
+        wandb_run_name = f"TinyLLM-Pretrain-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LearningRate-{args.learning_rate}"
+        wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
 
     # ========== 5. 定义模型、数据、优化器 ==========
     """
     📚 训练组件初始化：
-    - 模型: 根据配置创建MiniMind模型
+    - 模型: 根据配置创建TinyLLM模型
     - 数据集: 加载预训练数据
     - 采样器: 分布式训练的数据分配
     - 优化器: AdamW优化器

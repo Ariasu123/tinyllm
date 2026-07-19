@@ -1,29 +1,34 @@
 import os
 import sys
 
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DEFAULT_SAVE_DIR = os.path.join(PROJECT_ROOT, "out")
+
 __package__ = "trainer"
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.append(PROJECT_ROOT)
 
 import argparse  # 命令行参数解析
 import time  # 时间统计
 import warnings  # 警告控制
+from contextlib import nullcontext  # 上下文管理器
+
 import torch  # PyTorch框架
 import torch.distributed as dist  # 分布式训练支持
-from contextlib import nullcontext  # 上下文管理器
-from torch import optim, nn  # 优化器和神经网络模块
+from torch import optim  # 优化器和神经网络模块
 from torch.nn.parallel import DistributedDataParallel  # 分布式数据并行
 from torch.utils.data import DataLoader, DistributedSampler  # 数据加载器
-from model.model import MindConfig  # 模型配置
+
 from dataset.lm_dataset import SFTDataset  # 监督微调数据集
+from model.model import MindConfig  # 模型配置
 from trainer.trainer_utils import (
-    get_lr,
     Logger,
+    SkipBatchSampler,
+    get_lr,
+    init_distributed_mode,
+    init_model,
     is_main_process,
     lm_checkpoint,
-    init_distributed_mode,
     setup_seed,
-    init_model,
-    SkipBatchSampler,
 )  # 训练工具函数
 
 # 忽略警告信息，保持输出清洁
@@ -44,18 +49,14 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
     start_time = time.time()  # 记录开始时间
 
     # 遍历所有数据批次
-    for step, (input_ids, labels, attention_mask) in enumerate(
-        loader, start=start_step + 1
-    ):
+    for step, (input_ids, labels, attention_mask) in enumerate(loader, start=start_step + 1):
         # 📚 SFT特有：直接从数据集获取input_ids、labels和attention_mask
         # 与Pretrain不同，Pretrain需要(X, Y, loss_mask)三元组和手动计算loss
 
         # 将数据移到指定设备（GPU/CPU）
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
-        attention_mask = attention_mask.to(
-            args.device
-        )  # ！修正：接收并转移attention_mask
+        attention_mask = attention_mask.to(args.device)  # ！修正：接收并转移attention_mask
 
         # 📚 学习率调度：使用余弦退火+预热策略
         # 从初始学习率逐渐降低到接近0
@@ -137,15 +138,16 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
 
             # 📚 分布式模型处理：DDP模型需要通过.module访问真实模型
             # 其他情况下使用torch.compile的_orig_mod
-            raw_model = (
-                model.module if isinstance(model, DistributedDataParallel) else model
-            )
+            raw_model = model.module if isinstance(model, DistributedDataParallel) else model
             raw_model = getattr(raw_model, "_orig_mod", raw_model)
             state_dict = raw_model.state_dict()
 
             # 📚 半精度保存：将float32参数转为float16节省存储空间
             # 模型权重保存为半精度可以减小文件大小（约50%）
             torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
+
+            # 同时保存训练时的结构配置（config.json），供 eval / 推理直接读取
+            raw_model.config.save_pretrained(args.save_dir)
 
             # 保存完整训练状态（包括优化器、epoch、step等）
             lm_checkpoint(
@@ -156,7 +158,7 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
                 epoch=epoch,
                 step=step,
                 wandb=wandb,
-                save_dir="../checkpoints",
+                save_dir=checkpoint_dir,
                 scaler=scaler,
             )
 
@@ -168,13 +170,11 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="MokioMind Full SFT")
+    parser = argparse.ArgumentParser(description="TinyLLM Full SFT")
 
     # ========== 基础训练参数 ==========
-    parser.add_argument("--save_dir", type=str, default="../out", help="模型保存目录")
-    parser.add_argument(
-        "--save_weight", default="full_sft", type=str, help="保存权重的前缀名"
-    )
+    parser.add_argument("--save_dir", type=str, default=DEFAULT_SAVE_DIR, help="模型保存目录")
+    parser.add_argument("--save_weight", default="full_sft", type=str, help="保存权重的前缀名")
     parser.add_argument("--epochs", type=int, default=2, help="训练轮数")
     parser.add_argument("--batch_size", type=int, default=16, help="batch size")
     parser.add_argument("--learning_rate", type=float, default=1e-6, help="初始学习率")
@@ -190,9 +190,7 @@ if __name__ == "__main__":
     parser.add_argument("--num_workers", type=int, default=8, help="数据加载线程数")
 
     # ========== 训练策略参数 ==========
-    parser.add_argument(
-        "--accumulation_steps", type=int, default=1, help="梯度累积步数"
-    )
+    parser.add_argument("--accumulation_steps", type=int, default=1, help="梯度累积步数")
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=100, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=1000, help="模型保存间隔")
@@ -218,7 +216,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_path",
         type=str,
-        default="../dataset/sft_mini_512.jsonl",
+        default=os.path.join(PROJECT_ROOT, "dataset", "sft_mini_512.jsonl"),
         help="训练数据路径",
     )
     parser.add_argument(
@@ -237,9 +235,7 @@ if __name__ == "__main__":
 
     # ========== 实验跟踪参数 ==========
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
-    parser.add_argument(
-        "--wandb_project", type=str, default="MokioMind-Full-SFT", help="wandb项目名"
-    )
+    parser.add_argument("--wandb_project", type=str, default="TinyLLM-Full-SFT", help="wandb项目名")
     parser.add_argument(
         "--use_compile",
         default=0,
@@ -249,6 +245,7 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+    checkpoint_dir = os.path.join(args.save_dir, "checkpoints")
 
     # ========== 1. 初始化环境和随机种子 ==========
     """
@@ -259,9 +256,7 @@ if __name__ == "__main__":
     local_rank = init_distributed_mode()  # 初始化分布式环境
     if dist.is_initialized():
         args.device = f"cuda:{local_rank}"  # 分布式训练时使用对应GPU
-    setup_seed(
-        42 + (dist.get_rank() if dist.is_initialized() else 0)
-    )  # 不同进程使用不同种子
+    setup_seed(42 + (dist.get_rank() if dist.is_initialized() else 0))  # 不同进程使用不同种子
 
     # ========== 2. 配置目录、模型参数、检查点 ==========
     """
@@ -277,7 +272,7 @@ if __name__ == "__main__":
     )
     # 尝试加载断点续训数据
     ckp_data = (
-        lm_checkpoint(lm_config, weight=args.save_weight, save_dir="../checkpoints")
+        lm_checkpoint(lm_config, weight=args.save_weight, save_dir=checkpoint_dir)
         if args.from_resume == 1
         else None
     )
@@ -292,9 +287,7 @@ if __name__ == "__main__":
     device_type = "cuda" if "cuda" in args.device else "cpu"
     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
     # CPU不支持autocast，使用nullcontext作为空操作
-    autocast_ctx = (
-        nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
-    )
+    autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
 
     # ========== 4. 配置实验跟踪系统 ==========
     """
@@ -308,10 +301,8 @@ if __name__ == "__main__":
 
         wandb_id = ckp_data.get("wandb_id") if ckp_data else None
         resume = "must" if wandb_id else None  # 必须恢复到同一实验
-        wandb_run_name = f"MokioMind-Full-SFT-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LearningRate-{args.learning_rate}"
-        wandb.init(
-            project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume
-        )
+        wandb_run_name = f"TinyLLM-Full-SFT-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LearningRate-{args.learning_rate}"
+        wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
 
     # ========== 5. 定义模型、数据、优化器 ==========
     """
@@ -319,7 +310,9 @@ if __name__ == "__main__":
     - SFT: SFTDataset - 监督微调数据集，包含instruction和response
     - Pretrain: PretrainDataset - 预训练数据集，包含原始文本和mask
     """
-    model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
+    model, tokenizer = init_model(
+        lm_config, args.from_weight, save_dir=args.save_dir, device=args.device
+    )
 
     # 📚 torch.compile加速：JIT编译模型获得20%~40%性能提升
     if args.use_compile == 1:
@@ -373,9 +366,7 @@ if __name__ == "__main__":
         # 📚 断点续训处理：
         # 第一个epoch且有检查点时，跳过已训练的step
         skip = start_step if (epoch == start_epoch and start_step > 0) else 0
-        batch_sampler = SkipBatchSampler(
-            train_sampler or indices, args.batch_size, skip
-        )
+        batch_sampler = SkipBatchSampler(train_sampler or indices, args.batch_size, skip)
         loader = DataLoader(
             train_ds,
             batch_sampler=batch_sampler,

@@ -1,6 +1,7 @@
+import math
 import os
 import random
-import math
+
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -24,8 +25,8 @@ def Logger(content):
 # 使用余弦退火策略动态计算当前 step 对应的学习率。
 # 学习率会从初始 lr 平滑衰减到 0.1 * lr，有助于训练后期更稳定地收敛。
 def get_lr(current_step, total_steps, lr):
-    return (
-        lr * (0.1 + 0.45 * (1 + math.cos(math.pi * current_step / total_steps)))
+    return lr * (
+        0.1 + 0.45 * (1 + math.cos(math.pi * current_step / total_steps))
     )  # ！修正：原公式 step=0 时 lr=1.1*lr 超出设定值，现修正为 step=0→lr, step=end→0.1*lr
 
 
@@ -120,7 +121,9 @@ def lm_checkpoint(
             "optimizer": optimizer.state_dict(),  # 优化器动量等状态。
             "epoch": epoch,
             "step": step,
-            "world_size": dist.get_world_size() if dist.is_initialized() else 1,  # 保存训练时 GPU 数量。
+            "world_size": dist.get_world_size()
+            if dist.is_initialized()
+            else 1,  # 保存训练时 GPU 数量。
             "wandb_id": wandb_id,  # 便于续训时接回原实验记录。
         }
 
@@ -152,9 +155,7 @@ def lm_checkpoint(
             # 学习率调度、日志记录或保存策略时更合理。
             if saved_ws != current_ws:
                 ckp_data["step"] = ckp_data["step"] * saved_ws // current_ws
-                Logger(
-                    f"GPU数量变化({saved_ws}→{current_ws})，step已自动转换为{ckp_data['step']}"
-                )
+                Logger(f"GPU数量变化({saved_ws}→{current_ws})，step已自动转换为{ckp_data['step']}")
 
             return ckp_data
         return None
@@ -172,6 +173,7 @@ def init_model(
     device="cuda",
 ):
     from transformers import AutoTokenizer
+
     from model.model import MindCausalLM
 
     # 以 trainer 目录为基准反推出项目根目录，避免依赖外部运行时 cwd。
@@ -194,18 +196,23 @@ def init_model(
     if from_weight != "none":
         # 加载权重文件时，同样根据是否启用 MoE 来拼接文件名，
         # 确保配置和权重文件能够正确匹配。
-        moe_suffix = (
-            "_moe" if hasattr(lm_config, "use_moe") and lm_config.use_moe else ""
-        )
-        weight_path = (
-            f"{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth"
-        )
+        moe_suffix = "_moe" if hasattr(lm_config, "use_moe") and lm_config.use_moe else ""
+        weight_path = f"{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth"
 
         weights = torch.load(weight_path, map_location=device)
 
         # strict=False 允许权重和当前模型结构存在部分不完全匹配的情况，
         # 例如增删了一些层、额外缓存参数等，适合微调或兼容性加载场景。
-        model.load_state_dict(weights, strict=False)
+        # 捕获返回值并打印告警，避免权重静默加载错（例如结构改了却没发现）。
+        load_result = model.load_state_dict(weights, strict=False)
+        if load_result.missing_keys:
+            Logger(
+                f"[init_model] 警告：以下参数未从权重文件加载（missing_keys）: {load_result.missing_keys}"
+            )
+        if load_result.unexpected_keys:
+            Logger(
+                f"[init_model] 警告：权重文件中存在未被使用的参数（unexpected_keys）: {load_result.unexpected_keys}"
+            )
 
     # 统计可训练参数量，方便快速确认模型规模是否符合预期。
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)

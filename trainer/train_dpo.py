@@ -2,31 +2,36 @@ import os
 import sys
 
 # 📚 Python模块系统
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DEFAULT_SAVE_DIR = os.path.join(PROJECT_ROOT, "out")
+
 __package__ = "trainer"
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.append(PROJECT_ROOT)
 
 import argparse  # 命令行参数解析
 import time  # 时间统计
-import torch  # PyTorch深度学习框架
-import torch.nn.functional as F  # 神经网络函数
-import torch.distributed as dist  # 分布式训练支持
 from contextlib import nullcontext  # 上下文管理器
+
+import torch  # PyTorch深度学习框架
+import torch.distributed as dist  # 分布式训练支持
+import torch.nn.functional as F  # 神经网络函数
 from torch import optim  # 优化器
 from torch.nn.parallel import DistributedDataParallel  # 分布式数据并行
 from torch.utils.data import DataLoader, DistributedSampler  # 数据加载
 
-# MokioMind相关组件
-from model.model import MindConfig  # 模型配置
 from dataset.lm_dataset import DPODataset  # DPO数据集
+
+# TinyLLM相关组件
+from model.model import MindConfig  # 模型配置
 from trainer.trainer_utils import (  # 训练工具函数
-    get_lr,
     Logger,
+    SkipBatchSampler,
+    get_lr,
+    init_distributed_mode,
+    init_model,
     is_main_process,
     lm_checkpoint,
-    init_distributed_mode,
     setup_seed,
-    init_model,
-    SkipBatchSampler,
 )
 
 
@@ -35,9 +40,7 @@ def logits_to_log_probs(logits, labels):
     log_probs = F.log_softmax(logits, dim=2)
     # 从log词表概率里选出label对应的log概率
     # 也就是从拿到token在其对应位置的概率
-    log_probs_per_token = torch.gather(
-        log_probs, dim=2, index=labels.unsqueeze(2)
-    ).squeeze(
+    log_probs_per_token = torch.gather(log_probs, dim=2, index=labels.unsqueeze(2)).squeeze(
         -1
     )  # ！修正：原.unsqueeze(-1)导致维度错误[B,S,1,1]，应用.squeeze(-1)降维到[B,S]
     return log_probs_per_token
@@ -69,9 +72,7 @@ def dpo_loss(ref_log_probs, policy_log_probs, mask, beta):
     return loss.mean()
 
 
-def train_epoch(
-    epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=None, beta=0.1
-):
+def train_epoch(epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=None, beta=0.1):
     start_time = time.time()
     for step, batch in enumerate(loader, start=start_step + 1):
         x_chosen = batch["x_chosen"].to(args.device)
@@ -111,17 +112,13 @@ def train_epoch(
 
             # 📚 策略模型前向传播
             # 策略模型是需要优化的主要模型
-            outputs = model(
-                x, attention_mask=attention_mask
-            )  # ！修正：加入attention_mask
+            outputs = model(x, attention_mask=attention_mask)  # ！修正：加入attention_mask
             logits = outputs.logits
             policy_log_probs = logits_to_log_probs(logits, y)
 
             # 📚 DPO损失计算
             dpo_loss_val = dpo_loss(ref_log_probs, policy_log_probs, mask, beta=beta)
-            loss = (
-                dpo_loss_val + outputs.aux_loss
-            )  # ！修正：原缺少aux_loss，MoE辅助损失被丢弃
+            loss = dpo_loss_val + outputs.aux_loss  # ！修正：原缺少aux_loss，MoE辅助损失被丢弃
             loss = loss / args.accumulation_steps
 
         # 📚 反向传播
@@ -146,9 +143,7 @@ def train_epoch(
             )
 
             if wandb:
-                wandb.log(
-                    {"loss": current_loss, "lr": current_lr, "epoch_Time": eta_min}
-                )
+                wandb.log({"loss": current_loss, "lr": current_lr, "epoch_Time": eta_min})
 
         # 📚 模型保存
         if (step % args.save_interval == 0 or step == iters) and is_main_process():
@@ -161,6 +156,14 @@ def train_epoch(
                 state_dict = model.state_dict()
             state_dict = {k: v.half() for k, v in state_dict.items()}  # 半精度保存
             torch.save(state_dict, ckp)
+
+            # 同时保存训练时的结构配置（config.json），供 eval / 推理直接读取
+            config_model = (
+                model.module
+                if isinstance(model, torch.nn.parallel.DistributedDataParallel)
+                else model
+            )
+            config_model.config.save_pretrained(args.save_dir)
             lm_checkpoint(
                 lm_config,
                 weight=args.save_weight,
@@ -170,7 +173,7 @@ def train_epoch(
                 epoch=epoch,
                 step=step,
                 wandb=wandb,
-                save_dir="../checkpoints",
+                save_dir=checkpoint_dir,
             )
             model.train()
 
@@ -178,7 +181,7 @@ def train_epoch(
 if __name__ == "__main__":
     """
     DPO主函数：直接偏好优化脚本的入口点
-    
+
     📚 DPO训练流程：
     1. 准备策略模型和参考模型
     2. 加载偏好数据（chosen vs rejected）
@@ -188,21 +191,13 @@ if __name__ == "__main__":
     """
 
     # 📚 命令行参数解析
-    parser = argparse.ArgumentParser(
-        description="MokioMind DPO (Direct Preference Optimization)"
-    )
+    parser = argparse.ArgumentParser(description="TinyLLM DPO (Direct Preference Optimization)")
 
     # ========== 基础训练参数 ==========
-    parser.add_argument("--save_dir", type=str, default="../out", help="模型保存目录")
-    parser.add_argument(
-        "--save_weight", default="dpo", type=str, help="保存权重的前缀名"
-    )
-    parser.add_argument(
-        "--epochs", type=int, default=1, help="训练轮数（DPO通常1-2轮）"
-    )
-    parser.add_argument(
-        "--batch_size", type=int, default=4, help="batch size（DPO batch较小）"
-    )
+    parser.add_argument("--save_dir", type=str, default=DEFAULT_SAVE_DIR, help="模型保存目录")
+    parser.add_argument("--save_weight", default="dpo", type=str, help="保存权重的前缀名")
+    parser.add_argument("--epochs", type=int, default=1, help="训练轮数（DPO通常1-2轮）")
+    parser.add_argument("--batch_size", type=int, default=4, help="batch size（DPO batch较小）")
 
     # 📚 DPO学习率知识点
     # DPO学习率通常很小，避免过度优化导致遗忘
@@ -225,9 +220,7 @@ if __name__ == "__main__":
     parser.add_argument("--num_workers", type=int, default=1, help="数据加载线程数")
 
     # ========== 训练策略 ==========
-    parser.add_argument(
-        "--accumulation_steps", type=int, default=1, help="梯度累积步数"
-    )
+    parser.add_argument("--accumulation_steps", type=int, default=1, help="梯度累积步数")
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=100, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=100, help="模型保存间隔")
@@ -235,9 +228,7 @@ if __name__ == "__main__":
     # ========== 模型架构参数 ==========
     parser.add_argument("--hidden_size", default=512, type=int, help="隐藏层维度")
     parser.add_argument("--num_hidden_layers", default=8, type=int, help="隐藏层数量")
-    parser.add_argument(
-        "--max_seq_len", default=1024, type=int, help="训练的最大截断长度"
-    )
+    parser.add_argument("--max_seq_len", default=1024, type=int, help="训练的最大截断长度")
     parser.add_argument(
         "--use_moe",
         default=0,
@@ -250,7 +241,10 @@ if __name__ == "__main__":
     # 📚 DPO数据格式知识点
     # 数据包含chosen（偏好）和rejected（不偏好）回答配对
     parser.add_argument(
-        "--data_path", type=str, default="../dataset/dpo.jsonl", help="DPO训练数据路径"
+        "--data_path",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "dataset", "dpo.jsonl"),
+        help="DPO训练数据路径",
     )
 
     # 📚 DPO权重继承知识点
@@ -271,17 +265,14 @@ if __name__ == "__main__":
 
     # 📚 DPO beta参数知识点
     # beta控制优化强度，0.1-0.5是常见范围
-    parser.add_argument(
-        "--beta", default=0.1, type=float, help="DPO中的beta参数（控制优化强度）"
-    )
+    parser.add_argument("--beta", default=0.1, type=float, help="DPO中的beta参数（控制优化强度）")
 
     # ========== 实验跟踪 ==========
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
-    parser.add_argument(
-        "--wandb_project", type=str, default="MokioMind-DPO", help="wandb项目名"
-    )
+    parser.add_argument("--wandb_project", type=str, default="TinyLLM-DPO", help="wandb项目名")
 
     args = parser.parse_args()
+    checkpoint_dir = os.path.join(args.save_dir, "checkpoints")
 
     # ========== 1. 初始化环境和随机种子 ==========
     local_rank = init_distributed_mode()
@@ -297,7 +288,7 @@ if __name__ == "__main__":
         use_moe=bool(args.use_moe),
     )
     ckp_data = (
-        lm_checkpoint(lm_config, weight=args.save_weight, save_dir="../checkpoints")
+        lm_checkpoint(lm_config, weight=args.save_weight, save_dir=checkpoint_dir)
         if args.from_resume == 1
         else None
     )
@@ -305,9 +296,7 @@ if __name__ == "__main__":
     # ========== 3. 设置混合精度 ==========
     device_type = "cuda" if "cuda" in args.device else "cpu"
     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
-    autocast_ctx = (
-        nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
-    )
+    autocast_ctx = nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
 
     # ========== 4. 配置wandb ==========
     wandb = None
@@ -316,28 +305,28 @@ if __name__ == "__main__":
 
         wandb_id = ckp_data.get("wandb_id") if ckp_data else None
         resume = "must" if wandb_id else None
-        wandb_run_name = f"MokioMind-DPO-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LR-{args.learning_rate}"
-        wandb.init(
-            project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume
+        wandb_run_name = (
+            f"TinyLLM-DPO-Epoch-{args.epochs}-BatchSize-{args.batch_size}-LR-{args.learning_rate}"
         )
+        wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
 
     # ========== 5. 定义模型和参考模型 ==========
     # 📚 DPO双模型架构
     # 策略模型：需要优化的模型
     # 参考模型：冻结的baseline模型
-    model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
-    Logger(
-        f"策略模型总参数量：{sum(p.numel() for p in model.parameters()) / 1e6:.3f} M"
+    model, tokenizer = init_model(
+        lm_config, args.from_weight, save_dir=args.save_dir, device=args.device
     )
+    Logger(f"策略模型总参数量：{sum(p.numel() for p in model.parameters()) / 1e6:.3f} M")
 
     # 📚 参考模型初始化
     # 参考模型与策略模型初始权重相同，但完全冻结
-    ref_model, _ = init_model(lm_config, args.from_weight, device=args.device)
+    ref_model, _ = init_model(
+        lm_config, args.from_weight, save_dir=args.save_dir, device=args.device
+    )
     ref_model.eval()  # 设为评估模式
     ref_model.requires_grad_(False)  # 冻结所有参数
-    Logger(
-        f"参考模型总参数量：{sum(p.numel() for p in ref_model.parameters()) / 1e6:.3f} M"
-    )
+    Logger(f"参考模型总参数量：{sum(p.numel() for p in ref_model.parameters()) / 1e6:.3f} M")
 
     # 📚 DPO数据集
     train_ds = DPODataset(args.data_path, tokenizer, max_length=args.max_seq_len)
@@ -394,6 +383,4 @@ if __name__ == "__main__":
                 num_workers=args.num_workers,
                 pin_memory=True,
             )
-            train_epoch(
-                epoch, loader, len(loader), ref_model, lm_config, 0, wandb, args.beta
-            )
+            train_epoch(epoch, loader, len(loader), ref_model, lm_config, 0, wandb, args.beta)
