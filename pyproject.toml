@@ -1,13 +1,32 @@
 [project]
-name = "minimind"
+name = "tinyllm"
 version = "0.1.0"
-description = "Add your description here"
+description = "TinyLLM: 从零实现的小型 LLM（MoE/YaRN/完整 RLHF 链路），参考 MiniMind"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "datasets>=4.8.4",
     "numpy>=2.3.4",
-    "pandas>=2.3.3",
     "torch>=2.9.0",
-    "transformers>=4.57.1",
+    "transformers>=4.57.1,<5",
+    "swanlab>=0.6.0",
 ]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.14.0",
+    "pytest>=8.0.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP"]
+# E501 行宽交给 formatter 处理，长注释/字符串不强制
+# E402 trainer 脚本需要先 sys.path.append(PROJECT_ROOT) 再 import 项目模块，属有意为之
+ignore = ["E501", "E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
