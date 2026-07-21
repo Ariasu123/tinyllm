@@ -1,5 +1,6 @@
 import argparse
 import os
+import sys
 import warnings
 
 import torch
@@ -21,6 +22,18 @@ def resolve_save_dir(save_dir):
     if os.path.isabs(save_dir):
         return save_dir
     return os.path.join(PROJECT_ROOT, save_dir)
+
+
+def safe_input(prompt):
+    """以 UTF-8 读取 stdin，避免终端 locale 非 UTF-8 时中文输入解码失败。"""
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    try:
+        line = sys.stdin.buffer.readline()
+    except AttributeError:
+        # 某些 mock / 测试环境没有 buffer，回退到普通 input
+        return input()
+    return line.decode("utf-8", errors="replace").rstrip("\n")
 
 
 def init_model(args):
@@ -155,6 +168,12 @@ def main():
         help="输入模式（0=自动测试/单轮，1=手动输入/多轮；默认None时交互询问）",
     )
     parser.add_argument(
+        "--prompt",
+        default=None,
+        type=str,
+        help="单条 prompt（提供时直接生成回复并退出，避免交互式 input 在无头环境报错）",
+    )
+    parser.add_argument(
         "--device",
         default="cuda" if torch.cuda.is_available() else "cpu",
         type=str,
@@ -179,19 +198,27 @@ def main():
     # `input_mode` 决定是跑预设问题，还是进入手动对话。
     conversation = []
     model, tokenizer = init_model(args)
-    # 未显式指定 --input_mode 时保持交互询问；指定后跳过 input()，适配无头环境。
-    input_mode = (
-        args.input_mode
-        if args.input_mode is not None
-        else int(input("[0] 自动测试\n[1] 手动输入\n"))
-    )
+
+    # 如果显式提供了 --prompt，直接走单条生成模式，避免无头环境下的 input() EOFError
+    if args.prompt is not None:
+        input_mode = 2
+    elif args.input_mode is not None:
+        input_mode = args.input_mode
+    else:
+        input_mode = int(safe_input("[0] 自动测试\n[1] 手动输入\n"))
 
     # streamer 会在生成过程中把新 token 实时打印出来，形成“边生成边显示”的交互体验。
     streamer = TextStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
 
     # 自动模式: 遍历预设 prompts
     # 手动模式: 持续读取用户输入，直到输入空字符串为止
-    prompt_iter = prompts if input_mode == 0 else iter(lambda: input("👶: "), "")
+    # prompt 模式: 只处理单条 --prompt
+    if input_mode == 2:
+        prompt_iter = [args.prompt]
+    elif input_mode == 0:
+        prompt_iter = prompts
+    else:
+        prompt_iter = iter(lambda: safe_input("👶: "), "")
     for prompt in prompt_iter:
         # 每轮生成前固定随机种子，保证在相同参数下更容易复现输出。
         setup_seed(2026)  # or setup_seed(random.randint(0, 2048))
