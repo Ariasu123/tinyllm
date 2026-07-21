@@ -1,12 +1,23 @@
+import json
 import os
 import random
 
 import torch
-from datasets import load_dataset
 from torch.utils.data import Dataset
 
 # 禁用 Hugging Face tokenizer 的多线程提示，避免训练时反复打印警告。
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+
+def _load_jsonl(file_path):
+    """直接逐行读取 JSONL 文件，绕过 datasets 库在大文件上的卡死/锁问题。"""
+    samples = []
+    with open(file_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                samples.append(json.loads(line))
+    return samples
 
 
 def pre_processing_chat(conversations, add_system_ratio=0.2):
@@ -63,7 +74,7 @@ class PretrainDataset(Dataset):
         # 取出来的一行通常会被转成一个 Python dict，例如：
         # {"text": "今天天气很好"}
         # split="train" 的意思是：直接取出名为 train 的那一份数据，
-        self.samples = load_dataset("json", data_files=data_path, split="train")
+        self.samples = _load_jsonl(data_path)
 
     def __len__(self):
         # len(self.samples) 调用的是 Hugging Face Dataset 的长度方法，
@@ -109,7 +120,7 @@ class SFTDataset(Dataset):
         super().__init__()
         self.tokenizer = tokenizer
         self.max_length = max_length
-        self.samples = load_dataset("json", data_files=jsonl_path, split="train")
+        self.samples = _load_jsonl(jsonl_path)
         # 预先 tokenize assistant 回复的起始标记（BOS + "assistant\n"）
         # 用于在 generate_labels 中定位每段 assistant 回复的开始位置
         self.bos_id = tokenizer(
@@ -245,7 +256,7 @@ class DPODataset(Dataset):
             f"{tokenizer.bos_token}assistant\n", add_special_tokens=False
         ).input_ids
         self.eos_id = tokenizer(f"{tokenizer.eos_token}\n", add_special_tokens=False).input_ids
-        self.samples = load_dataset("json", data_files=file_path, split="train")
+        self.samples = _load_jsonl(file_path)
 
     def __len__(self):
         return len(self.samples)
@@ -368,7 +379,7 @@ class RLAIFDataset(Dataset):
         super().__init__()
         self.tokenizer = tokenizer
         self.max_length = max_length
-        self.samples = load_dataset("json", data_files=jsonl_path, split="train")
+        self.samples = _load_jsonl(jsonl_path)
         # 保留 bos_id / eos_id 以兼容未来可能的 mask 扩展
         self.bos_id = tokenizer(
             f"{tokenizer.bos_token}assistant", add_special_tokens=False
