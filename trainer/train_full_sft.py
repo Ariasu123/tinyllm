@@ -60,7 +60,8 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
 
         # 📚 学习率调度：使用余弦退火+预热策略
         # 从初始学习率逐渐降低到接近0
-        lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate)
+        warmup_steps = int(args.epochs * iters * args.warmup_ratio)
+        lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, warmup_steps)
         for param_group in optimizer.param_groups:
             param_group["lr"] = lr
 
@@ -175,9 +176,9 @@ if __name__ == "__main__":
     # ========== 基础训练参数 ==========
     parser.add_argument("--save_dir", type=str, default=DEFAULT_SAVE_DIR, help="模型保存目录")
     parser.add_argument("--save_weight", default="full_sft", type=str, help="保存权重的前缀名")
-    parser.add_argument("--epochs", type=int, default=2, help="训练轮数")
-    parser.add_argument("--batch_size", type=int, default=16, help="batch size")
-    parser.add_argument("--learning_rate", type=float, default=1e-6, help="初始学习率")
+    parser.add_argument("--epochs", type=int, default=4, help="训练轮数")
+    parser.add_argument("--batch_size", type=int, default=32, help="batch size")
+    parser.add_argument("--learning_rate", type=float, default=2e-5, help="初始学习率")
 
     # ========== 硬件和性能参数 ==========
     parser.add_argument(
@@ -194,13 +195,14 @@ if __name__ == "__main__":
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=100, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=1000, help="模型保存间隔")
+    parser.add_argument("--warmup_ratio", type=float, default=0.1, help="学习率 warm-up 步数占总步数的比例")
 
     # ========== 模型架构参数 ==========
     parser.add_argument("--hidden_size", default=512, type=int, help="隐藏层维度")
     parser.add_argument("--num_hidden_layers", default=8, type=int, help="隐藏层数量")
     parser.add_argument(
         "--max_seq_len",
-        default=340,
+        default=512,
         type=int,
         help="训练的最大截断长度（中文1token≈1.5~1.7字符）",
     )
@@ -216,7 +218,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_path",
         type=str,
-        default=os.path.join(PROJECT_ROOT, "dataset", "sft_mini_512.jsonl"),
+        default=os.path.join(PROJECT_ROOT, "dataset", "sft_t2t_mini.jsonl"),
         help="训练数据路径",
     )
     parser.add_argument(

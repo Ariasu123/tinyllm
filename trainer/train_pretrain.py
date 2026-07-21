@@ -92,7 +92,8 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
 
         # - `epoch * iters` 表示前面完整 epoch 大约已经走过的步数`+ step` 表示当前 epoch 内已经进行到第几步
         # `args.epochs * iters`:- 表示整个训练过程计划执行的总步数，用作学习率衰减的分母
-        lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate)
+        warmup_steps = int(args.epochs * iters * args.warmup_ratio)
+        lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, warmup_steps)
 
         # 优化器可能包含多个 param_group。
         # 这里统一把每个参数组的学习率都更新为当前 step 对应的值。
@@ -264,6 +265,7 @@ if __name__ == "__main__":
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=100, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=100, help="模型保存间隔")
+    parser.add_argument("--warmup_ratio", type=float, default=0.1, help="学习率 warm-up 步数占总步数的比例")
 
     # ========== 模型架构参数 ==========
     parser.add_argument("--hidden_size", default=512, type=int, help="隐藏层维度")

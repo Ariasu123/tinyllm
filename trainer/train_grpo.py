@@ -334,6 +334,12 @@ if __name__ == "__main__":
         help="Reward模型路径（本地路径或 HuggingFace hub id）",
     )
     parser.add_argument(
+        "--reward_tokenizer_path",
+        type=str,
+        default="internlm/internlm2-1_8b",
+        help="Reward模型对应tokenizer路径（本地路径或 HuggingFace hub id）",
+    )
+    parser.add_argument(
         "--from_resume",
         default=0,
         type=int,
@@ -399,7 +405,14 @@ if __name__ == "__main__":
         args.reward_model_path, torch_dtype=torch.float16, trust_remote_code=True
     )
     reward_model = reward_model.to(args.device).eval().requires_grad_(False)
-    reward_tokenizer = AutoTokenizer.from_pretrained(args.reward_model_path, trust_remote_code=True)
+    reward_tokenizer = AutoTokenizer.from_pretrained(args.reward_tokenizer_path, trust_remote_code=True)
+    # InternLM2 基座模型的 tokenizer 没有默认 chat_template，但 reward 模型打分需要它
+    if not reward_tokenizer.chat_template:
+        reward_tokenizer.chat_template = (
+            "{% for message in messages %}"
+            "{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' + '\\n'}}"
+            "{% endfor %}"
+        )
 
     train_ds = RLAIFDataset(args.data_path, tokenizer, max_length=lm_config.max_position_embeddings)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None

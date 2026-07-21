@@ -197,7 +197,7 @@ if __name__ == "__main__":
     parser.add_argument("--save_dir", type=str, default=DEFAULT_SAVE_DIR, help="模型保存目录")
     parser.add_argument("--save_weight", default="dpo", type=str, help="保存权重的前缀名")
     parser.add_argument("--epochs", type=int, default=1, help="训练轮数（DPO通常1-2轮）")
-    parser.add_argument("--batch_size", type=int, default=4, help="batch size（DPO batch较小）")
+    parser.add_argument("--batch_size", type=int, default=8, help="batch size（DPO batch较小）")
 
     # 📚 DPO学习率知识点
     # DPO学习率通常很小，避免过度优化导致遗忘
@@ -205,8 +205,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--learning_rate",
         type=float,
-        default=4e-8,
-        help="初始学习率（建议<=5e-8避免遗忘）",
+        default=2e-6,
+        help="初始学习率（建议<=5e-6避免遗忘）",
     )
 
     # ========== 硬件配置 ==========
@@ -220,7 +220,7 @@ if __name__ == "__main__":
     parser.add_argument("--num_workers", type=int, default=1, help="数据加载线程数")
 
     # ========== 训练策略 ==========
-    parser.add_argument("--accumulation_steps", type=int, default=1, help="梯度累积步数")
+    parser.add_argument("--accumulation_steps", type=int, default=2, help="梯度累积步数")
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=100, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=100, help="模型保存间隔")

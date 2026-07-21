@@ -19,15 +19,17 @@ def is_main_process():
 # 这样可以避免多卡训练时每张卡都重复打印相同信息，导致终端输出混乱。
 def Logger(content):
     if is_main_process():
-        print(content)
+        print(content, flush=True)
 
 
-# 使用余弦退火策略动态计算当前 step 对应的学习率。
-# 学习率会从初始 lr 平滑衰减到 0.1 * lr，有助于训练后期更稳定地收敛。
-def get_lr(current_step, total_steps, lr):
-    return lr * (
-        0.1 + 0.45 * (1 + math.cos(math.pi * current_step / total_steps))
-    )  # ！修正：原公式 step=0 时 lr=1.1*lr 超出设定值，现修正为 step=0→lr, step=end→0.1*lr
+# 使用带 warm-up 的余弦退火策略动态计算当前 step 对应的学习率。
+# 前 warmup_steps 步线性从 0 升到 lr，之后按余弦衰减到 0.1 * lr，
+# 有助于训练初期稳定、后期更精细地收敛。
+def get_lr(current_step, total_steps, lr, warmup_steps=0):
+    if current_step < warmup_steps:
+        return lr * current_step / max(warmup_steps, 1)
+    progress = (current_step - warmup_steps) / max(total_steps - warmup_steps, 1)
+    return lr * (0.1 + 0.45 * (1 + math.cos(math.pi * progress)))
 
 
 # 初始化分布式训练环境。
