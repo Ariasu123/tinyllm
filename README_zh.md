@@ -1,8 +1,8 @@
-# TinyLLM
-
 <p align="center">
-  <img src="assets/tinyllm-icon.png" alt="TinyLM 图标" width="360">
+  <img src="assets/tinyllm-icon.png" alt="TinyLM 图标" width="160">
 </p>
+
+<h1 align="center">TinyLLM</h1>
 
 <p align="center">
   <a href="README.md">English</a> | <b>中文</b>
